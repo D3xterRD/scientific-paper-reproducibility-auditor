@@ -1,0 +1,560 @@
+"""Module 3: Code and data reproducibility auditor running in an isolated sandbox."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+from paper_auditor.llm_client import GeminiClient
+from paper_auditor.sandbox import SandboxRunner
+from paper_auditor.schemas import (
+    CheckEntry,
+    Citation,
+    Claim,
+    ClaimExtractionResult,
+    DataAndCodeCheck,
+    DataFileEntry,
+    EvidenceAssessment,
+    IngestedPaper,
+    ReproducibilityAuditResult,
+    SandboxExecutionResult,
+)
+
+
+class _UnassessableItem(BaseModel):
+    claim_id: int = Field(ge=1)
+    missing_files_or_variables: str
+    reason: str
+
+
+class _ArtifactNote(BaseModel):
+    target: str
+    reason: str
+
+
+class _VerificationPlan(BaseModel):
+    """LLM-generated script and unassessable-claim classification."""
+
+    verifiable_claim_ids: list[int] = Field(default_factory=list)
+    unassessable_claims: list[_UnassessableItem] = Field(default_factory=list)
+    verification_script: str = ""
+    not_executed_artifacts: list[_ArtifactNote] = Field(default_factory=list)
+
+
+class _ScriptRepair(BaseModel):
+    """Repaired script produced after inspecting sandbox traceback."""
+
+    fixed_script: str
+    notes: str = ""
+
+
+def _format_manifest_summary(ingested: IngestedPaper) -> str:
+    """Create a concise, complete data and supplement manifest for code synthesis."""
+    blocks: list[str] = []
+    if ingested.readme_text:
+        blocks.append("README.md:\n" + ingested.readme_text.strip()[:2000])
+
+    blocks.append("DATA & SUPPLEMENTS MANIFEST:")
+    for entry in ingested.data_manifest:
+        header = (
+            f"- {entry.rel_path} [type={entry.file_type}, role={entry.directory_role}, "
+            f"bytes={entry.size_bytes}]"
+        )
+        blocks.append(header)
+        if entry.parse_error:
+            blocks.append(f"  parse_error: {entry.parse_error}")
+        for sh in entry.sheets:
+            blocks.append(
+                f"  sheet={sh.sheet_name!r} n_rows={sh.n_rows} n_cols={sh.n_cols} "
+                f"row_range={sh.row_range} columns={sh.columns}"
+            )
+            if sh.sample_rows:
+                blocks.append(f"  sample_rows={json.dumps(sh.sample_rows[:3], ensure_ascii=False)[:700]}")
+        for robj in entry.r_objects:
+            blocks.append(
+                f"  r_object={robj.name!r} type={robj.r_type} shape={robj.shape_or_length} "
+                f"columns={robj.columns[:20]}"
+            )
+            if robj.sample_preview:
+                blocks.append(f"  preview={robj.sample_preview[:500]}")
+        if entry.line_range:
+            blocks.append(f"  line_range={entry.line_range}")
+            if entry.preview_lines and entry.file_type in {"python_script", "r_script", "rd_doc"}:
+                snippet = " | ".join(entry.preview_lines[:10])[:500]
+                blocks.append(f"  preview={snippet}")
+
+    if ingested.tables:
+        blocks.append("\nEXTRACTED PDF TABLES (summary reference):")
+        for tbl in ingested.tables[:10]:
+            cap = tbl.caption or ""
+            blocks.append(f"[{tbl.table_id} | p.{tbl.page}] {cap}\n{tbl.markdown[:1500]}")
+
+    return "\n".join(blocks)
+
+
+def _format_claims_prompt(claims_result: ClaimExtractionResult) -> str:
+    lines = ["NUMBERED CLAIMS TO AUDIT:"]
+    for c in claims_result.claims:
+        cites = ", ".join(
+            f"{ct.source_file}@p.{ct.page}" if ct.page else ct.source_file for ct in c.citations
+        )
+        lines.append(
+            f"{c.claim_id}. [{c.claim_type}] {c.claim_text} | reported_values={c.reported_values} "
+            f"| citations=[{cites}]"
+        )
+    return "\n".join(lines)
+
+
+def _build_plan_prompt(ingested: IngestedPaper, claims_result: ClaimExtractionResult) -> str:
+    manifest_str = _format_manifest_summary(ingested)
+    claims_str = _format_claims_prompt(claims_result)
+    return (
+        f"PAPER_ID: {ingested.paper_id}\n\n"
+        f"{claims_str}\n\n"
+        f"{manifest_str}\n\n"
+        "INSTRUCTIONS:\n"
+        "1. Decide rigorously which claims CAN be INDEPENDENTLY recomputed or arithmetically "
+        "verified using actual underlying counts, patient/sample rows, or raw measurements in "
+        "data/ and supplements/, versus which claims CANNOT be assessed.\n"
+        "2. CRITICAL EPISTEMIC RULE — NEVER RUBBER-STAMP:\n"
+        "   - Reading a precomputed metric (e.g. C-statistic, odds ratio, hazard ratio, p-value, "
+        "mean±SD, or NRI) out of a small summary CSV/table extracted from the paper itself does "
+        "NOT reproduce the statistical analysis! Unless data/ or supplements/ contains the "
+        "underlying participant/sample-level observations or raw counts needed to recompute that "
+        "statistic, you MUST put that claim in unassessable_claims (Cannot be assessed) and state "
+        "exactly what raw data or code is missing.\n"
+        "   - Only include a claim in verifiable_claim_ids if your script will ACTUALLY read "
+        "a file in data/ or supplements/ and compute something non-trivial (e.g. summing counts, "
+        "checking percentages/ratios from numerators & denominators, running statistical tests "
+        "from underlying rows/counts, or auditing raw sample-level Excel/RDA/CSV tables).\n"
+        "3. Write ONE self-contained Python 3.11 script in verification_script that:\n"
+        "   - Reads root = Path(os.environ['PAPER_DIR'])\n"
+        "   - Uses only stdlib + numpy, pandas, scipy, statsmodels, openpyxl, xlrd, rdata\n"
+        "   - Note on Excel headers: if row_range starts at e.g. '4..190', the header row is "
+        "1-based row 3 (skiprows=2 in pandas, or inspect the header row dynamically). For .rda, "
+        "use rdata.read_rda(path).\n"
+        "   - Evaluates each verifiable claim_id in an isolated try/except block.\n"
+        "   - Uses rounding tolerance (e.g. half of last decimal digit, or 1e-2 for percentages).\n"
+        "   - NEVER sets source_files=['paper.pdf'] or hardcodes reported constants as recomputed.\n"
+        "   - Every verified/contradicted entry MUST cite >=1 real file in data/ or supplements/ "
+        "and include numeric/boolean computed values in 'recomputed'.\n"
+        "   - If required variables are absent inside the inspected file, sets status to "
+        "'cannot_be_assessed'.\n"
+        "   - Prints strictly:\n"
+        "     print('__AUDIT_JSON_START__')\n"
+        "     print(json.dumps(results))\n"
+        "     print('__AUDIT_JSON_END__')\n"
+        "   where results maps str(claim_id) to:\n"
+        "     {'status': 'verified'|'contradicted'|'cannot_be_assessed', "
+        "'recomputed': {...}, 'reported': {...}, 'source_files': ['data/...'], 'notes': '...'}\n"
+    )
+
+
+def _audit_author_scripts(
+    ingested: IngestedPaper,
+    sandbox: SandboxRunner,
+) -> tuple[list[CheckEntry], list[CheckEntry]]:
+    """Run existing .py scripts safely and log .R scripts when no R runtime exists."""
+    verified_or_failed: list[CheckEntry] = []
+    not_executed: list[CheckEntry] = []
+    paper_dir = Path(ingested.paper_dir)
+
+    for entry in ingested.data_manifest:
+        if entry.file_type == "python_script":
+            res = sandbox.run_existing_python_file(entry.rel_path, paper_dir=paper_dir)
+            cite = Citation(
+                paper_id=ingested.paper_id,
+                source_file=entry.rel_path,
+                line_range=entry.line_range,
+            )
+            if res.exit_code == 0 and not res.timed_out:
+                verified_or_failed.append(
+                    CheckEntry(
+                        target=entry.rel_path,
+                        status="verified",
+                        details=f"Executed author Python script cleanly in {res.mode} sandbox ({res.duration_seconds}s).",
+                        script_path=entry.rel_path,
+                        stdout_excerpt=res.stdout[:500],
+                        citations=[cite],
+                    )
+                )
+            else:
+                verified_or_failed.append(
+                    CheckEntry(
+                        target=entry.rel_path,
+                        status="failed",
+                        details=f"Author Python script failed (exit={res.exit_code}, timed_out={res.timed_out}).",
+                        script_path=entry.rel_path,
+                        stdout_excerpt=res.stdout[:300],
+                        stderr_excerpt=res.stderr[:500],
+                        citations=[cite],
+                    )
+                )
+        elif entry.file_type == "r_script":
+            not_executed.append(
+                CheckEntry(
+                    target=entry.rel_path,
+                    status="not_executed",
+                    details="R runtime is not installed in the Python-only isolated sandbox; R script requires Rscript.",
+                    script_path=entry.rel_path,
+                    citations=[
+                        Citation(
+                            paper_id=ingested.paper_id,
+                            source_file=entry.rel_path,
+                            line_range=entry.line_range,
+                        )
+                    ],
+                )
+            )
+
+    return verified_or_failed, not_executed
+
+
+def _resolve_source_file_citations(
+    paper_id: str,
+    source_files: list[str],
+    manifest_map: dict[str, DataFileEntry],
+    claim: Claim,
+) -> list[Citation]:
+    """Combine claim paper citations with verified manifest file citations."""
+    combined = list(claim.citations)
+    seen_files = {c.source_file for c in combined}
+    for rel in source_files:
+        norm = rel.lstrip("/")
+        entry = manifest_map.get(norm)
+        if entry is not None and norm not in seen_files:
+            seen_files.add(norm)
+            combined.append(
+                Citation(
+                    paper_id=paper_id,
+                    source_file=entry.rel_path,
+                    line_range=entry.line_range,
+                    quote=f"Manifest sha256={entry.sha256[:12]}",
+                )
+            )
+    return combined
+
+
+def _has_numeric_computation(recomputed: dict[str, Any]) -> bool:
+    """Verify that recomputed contains at least one real numeric/bool computation."""
+    for key, val in recomputed.items():
+        if key == "reported":
+            continue
+        if isinstance(val, (int, float, bool)):
+            return True
+        if isinstance(val, dict) and _has_numeric_computation(val):
+            return True
+        if isinstance(val, list) and any(isinstance(item, (int, float, bool)) for item in val):
+            return True
+    return False
+
+
+def _valid_data_source_files(
+    source_files: list[str],
+    manifest_map: dict[str, DataFileEntry],
+) -> list[str]:
+    """Return only paths that correspond to actual non-PDF files in data_manifest."""
+    valid: list[str] = []
+    for rel in source_files:
+        norm = rel.lstrip("/")
+        entry = manifest_map.get(norm)
+        if entry is not None and entry.file_type != "pdf":
+            valid.append(norm)
+    return valid
+
+
+def _synthesize_assessments(
+    *,
+    ingested: IngestedPaper,
+    claims: list[Claim],
+    plan: _VerificationPlan,
+    sandbox_runs: list[SandboxExecutionResult],
+    manifest_map: dict[str, DataFileEntry],
+) -> tuple[list[EvidenceAssessment], DataAndCodeCheck]:
+    """Convert sandbox outputs and plan gaps into deterministic verdicts and 3-state checks."""
+    latest_run = sandbox_runs[-1] if sandbox_runs else None
+    parsed = latest_run.parsed_results if latest_run else {}
+    unassessable_map = {item.claim_id: item for item in plan.unassessable_claims}
+
+    assessments: list[EvidenceAssessment] = []
+    verified_checks: list[CheckEntry] = []
+    failed_checks: list[CheckEntry] = []
+    not_executed_checks: list[CheckEntry] = []
+
+    for claim in claims:
+        raw_res = parsed.get(str(claim.claim_id))
+        if isinstance(raw_res, dict):
+            raw_status = str(raw_res.get("status", "cannot_be_assessed")).lower()
+            recomputed = raw_res.get("recomputed")
+            recomputed_dict: dict[str, Any] = (
+                recomputed if isinstance(recomputed, dict) else {"value": recomputed}
+            )
+            if "reported" in raw_res:
+                recomputed_dict["reported"] = raw_res["reported"]
+            notes = str(raw_res.get("notes", "")).strip()
+            used_files = [
+                str(f) for f in raw_res.get("source_files", []) if isinstance(f, str)
+            ]
+            valid_data_files = _valid_data_source_files(used_files, manifest_map)
+            has_numeric = _has_numeric_computation(recomputed_dict)
+            citations = _resolve_source_file_citations(
+                ingested.paper_id, valid_data_files, manifest_map, claim
+            )
+
+            # Guardrail: Verified/Contradicted verdicts MUST cite an actual data/supplement file,
+            # carry numeric recomputed values, and have non-empty citations.
+            if raw_status == "verified" and citations and valid_data_files and has_numeric:
+                assessments.append(
+                    EvidenceAssessment(
+                        claim_id=claim.claim_id,
+                        verdict="Verified",
+                        rationale=notes or "Recomputed value matches reported metric within tolerance.",
+                        citations=citations,
+                        recomputed_values=recomputed_dict,
+                    )
+                )
+                verified_checks.append(
+                    CheckEntry(
+                        target=f"Claim {claim.claim_id}",
+                        status="verified",
+                        details=notes or "Verified via sandbox recomputation.",
+                        stdout_excerpt=json.dumps(recomputed_dict, ensure_ascii=False)[:400],
+                        citations=citations,
+                    )
+                )
+            elif raw_status == "contradicted" and citations and valid_data_files and has_numeric:
+                assessments.append(
+                    EvidenceAssessment(
+                        claim_id=claim.claim_id,
+                        verdict="Contradicted",
+                        rationale=notes or "Recomputed value diverges from reported claim.",
+                        citations=citations,
+                        recomputed_values=recomputed_dict,
+                    )
+                )
+                failed_checks.append(
+                    CheckEntry(
+                        target=f"Claim {claim.claim_id}",
+                        status="failed",
+                        details=notes or "Numerical discrepancy detected in sandbox.",
+                        stdout_excerpt=json.dumps(recomputed_dict, ensure_ascii=False)[:400],
+                        citations=citations,
+                    )
+                )
+            else:
+                if raw_status in {"verified", "contradicted"} and (not valid_data_files or not has_numeric):
+                    reason = (
+                        "Rejected ungrounded or non-computational verification check "
+                        "(no data/supplement file computation present)."
+                    )
+                else:
+                    reason = notes or "Insufficient data or missing traceable anchor to assess claim."
+                assessments.append(
+                    EvidenceAssessment(
+                        claim_id=claim.claim_id,
+                        verdict="Cannot be assessed",
+                        rationale=reason,
+                        citations=citations,
+                        recomputed_values=recomputed_dict,
+                        missing_evidence=reason,
+                    )
+                )
+                not_executed_checks.append(
+                    CheckEntry(
+                        target=f"Claim {claim.claim_id}",
+                        status="not_executed",
+                        details=reason,
+                        citations=citations,
+                    )
+                )
+            continue
+
+        un_item = unassessable_map.get(claim.claim_id)
+        if un_item is not None:
+            assessments.append(
+                EvidenceAssessment(
+                    claim_id=claim.claim_id,
+                    verdict="Cannot be assessed",
+                    rationale=un_item.reason,
+                    citations=claim.citations,
+                    missing_evidence=un_item.missing_files_or_variables,
+                )
+            )
+            not_executed_checks.append(
+                CheckEntry(
+                    target=f"Claim {claim.claim_id}",
+                    status="not_executed",
+                    details=f"{un_item.reason} (Missing: {un_item.missing_files_or_variables})",
+                    citations=claim.citations,
+                )
+            )
+        else:
+            err_msg = (
+                latest_run.stderr[:300]
+                if latest_run and latest_run.exit_code != 0
+                else "Verification script did not produce an assessment for this claim."
+            )
+            assessments.append(
+                EvidenceAssessment(
+                    claim_id=claim.claim_id,
+                    verdict="Cannot be assessed",
+                    rationale=err_msg,
+                    citations=claim.citations,
+                    missing_evidence=err_msg,
+                )
+            )
+            if latest_run and latest_run.exit_code != 0:
+                failed_checks.append(
+                    CheckEntry(
+                        target=f"Claim {claim.claim_id}",
+                        status="failed",
+                        details="Sandbox verification script exited with error before evaluating claim.",
+                        stderr_excerpt=latest_run.stderr[:400],
+                        citations=claim.citations,
+                    )
+                )
+            else:
+                not_executed_checks.append(
+                    CheckEntry(
+                        target=f"Claim {claim.claim_id}",
+                        status="not_executed",
+                        details=err_msg,
+                        citations=claim.citations,
+                    )
+                )
+
+    if latest_run and latest_run.exit_code != 0:
+        failed_checks.append(
+            CheckEntry(
+                target="generated_verification_script.py",
+                status="failed",
+                details=f"Verification script failed in {latest_run.mode} sandbox (exit={latest_run.exit_code}).",
+                stdout_excerpt=latest_run.stdout[:300],
+                stderr_excerpt=latest_run.stderr[:500],
+            )
+        )
+
+    for art in plan.not_executed_artifacts:
+        not_executed_checks.append(
+            CheckEntry(
+                target=art.target,
+                status="not_executed",
+                details=art.reason,
+            )
+        )
+
+    return assessments, DataAndCodeCheck(
+        verified=verified_checks,
+        failed=failed_checks,
+        not_executed=not_executed_checks,
+    )
+
+
+def audit_reproducibility(
+    ingested: IngestedPaper,
+    claims_result: ClaimExtractionResult,
+    llm_client: GeminiClient,
+    output_root: Path,
+    sandbox: SandboxRunner | None = None,
+) -> ReproducibilityAuditResult:
+    """Verify quantitative claims and author scripts inside an isolated sandbox."""
+    runner = sandbox or SandboxRunner(llm_client.settings)
+    paper_dir = Path(ingested.paper_dir)
+    manifest_map = {e.rel_path: e for e in ingested.data_manifest}
+
+    author_checks, author_not_exec = _audit_author_scripts(ingested, runner)
+
+    plan = llm_client.generate_structured(
+        stage="reproducibility_plan",
+        prompt=_build_plan_prompt(ingested, claims_result),
+        response_model=_VerificationPlan,
+        system_instruction=(
+            "You are a meticulous reproducibility engineer. Write accurate Python verification "
+            "code against the actual files in PAPER_DIR. Never fabricate outputs or declare "
+            "Verified when raw data is missing."
+        ),
+        model=llm_client.settings.gemini_reasoning_model,
+        paper_id=ingested.paper_id,
+    )
+
+    script = plan.verification_script.strip()
+    sandbox_runs: list[SandboxExecutionResult] = []
+    if script and plan.verifiable_claim_ids:
+        run1 = runner.run_python_code(script, paper_dir=paper_dir)
+        sandbox_runs.append(run1)
+
+        needs_repair = (run1.exit_code != 0 or not run1.parsed_results) and not run1.timed_out
+        if needs_repair:
+            repair_prompt = (
+                "Your verification script failed in the isolated sandbox.\n"
+                f"EXIT_CODE: {run1.exit_code}\n"
+                f"STDERR:\n{run1.stderr[:2000]}\n"
+                f"STDOUT:\n{run1.stdout[:1000]}\n\n"
+                f"ORIGINAL SCRIPT:\n```python\n{script}\n```\n\n"
+                f"{_format_manifest_summary(ingested)[:6000]}\n\n"
+                "Fix the Python script so it cleanly handles column names, header offsets, "
+                "or formatting and prints __AUDIT_JSON_START__ / __AUDIT_JSON_END__."
+            )
+            repaired = llm_client.generate_structured(
+                stage="reproducibility_repair",
+                prompt=repair_prompt,
+                response_model=_ScriptRepair,
+                system_instruction="Fix the Python verification script without fabricating data.",
+                model=llm_client.settings.gemini_reasoning_model,
+                paper_id=ingested.paper_id,
+            )
+            script = repaired.fixed_script.strip()
+            if script:
+                run2 = runner.run_python_code(script, paper_dir=paper_dir)
+                sandbox_runs.append(run2)
+
+    assessments, data_check = _synthesize_assessments(
+        ingested=ingested,
+        claims=claims_result.claims,
+        plan=plan,
+        sandbox_runs=sandbox_runs,
+        manifest_map=manifest_map,
+    )
+
+    for chk in author_checks:
+        if chk.status == "verified":
+            data_check.verified.append(chk)
+        else:
+            data_check.failed.append(chk)
+    data_check.not_executed.extend(author_not_exec)
+
+    # Record supplementary PDFs cleanly as non-code documents when not already listed.
+    existing_targets = {
+        c.target for c in (data_check.verified + data_check.failed + data_check.not_executed)
+    }
+    for entry in ingested.data_manifest:
+        if entry.file_type == "pdf" and entry.rel_path not in existing_targets:
+            data_check.not_executed.append(
+                CheckEntry(
+                    target=entry.rel_path,
+                    status="not_executed",
+                    details="Supplementary PDF document (audited via text/table extraction, not executable code).",
+                    citations=[Citation(paper_id=ingested.paper_id, source_file=entry.rel_path)],
+                )
+            )
+
+    audit = ReproducibilityAuditResult(
+        paper_id=ingested.paper_id,
+        assessments=assessments,
+        data_and_code_check=data_check,
+        verification_script=script,
+        sandbox_runs=sandbox_runs,
+    )
+
+    paper_out_dir = output_root.resolve() / ingested.paper_id
+    paper_out_dir.mkdir(parents=True, exist_ok=True)
+    if script:
+        (paper_out_dir / "verification_script.py").write_text(script, encoding="utf-8")
+    (paper_out_dir / "reproducibility_audit.json").write_text(
+        json.dumps(audit.model_dump(mode="json"), indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    return audit

@@ -1,0 +1,257 @@
+"""Unit tests for Module 3 sandbox execution and reproducibility auditing."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from paper_auditor.config import AuditorSettings
+from paper_auditor.ingestor import ingest_paper_folder
+from paper_auditor.llm_client import GeminiClient
+from paper_auditor.reproducibility_agent import audit_reproducibility
+from paper_auditor.sandbox import SandboxRunner
+from paper_auditor.schemas import Citation, Claim, ClaimExtractionResult
+
+
+class _QueuedModels:
+    def __init__(self, payloads: list[str]) -> None:
+        self._payloads = payloads
+        self.calls: int = 0
+
+    def generate_content(self, *, model: str, contents: Any, config: Any) -> Any:
+        payload = self._payloads[min(self.calls, len(self._payloads) - 1)]
+        self.calls += 1
+        return SimpleNamespace(
+            text=payload,
+            usage_metadata=SimpleNamespace(prompt_token_count=400, candidates_token_count=150),
+        )
+
+
+def test_sandbox_strips_secrets_and_reads_paper_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Subprocess sandbox mounts PAPER_DIR and hides host API keys."""
+    monkeypatch.setenv("GEMINI_API_KEY", "top-secret-key-must-not-leak")
+    paper_dir = tmp_path / "paper"
+    paper_dir.mkdir()
+    (paper_dir / "counts.csv").write_text("n\n10\n20\n", encoding="utf-8")
+
+    settings = AuditorSettings(SANDBOX_USE_DOCKER=False)
+    runner = SandboxRunner(settings)
+    code = (
+        "import json, os, pandas as pd\n"
+        "from pathlib import Path\n"
+        "df = pd.read_csv(Path(os.environ['PAPER_DIR']) / 'counts.csv')\n"
+        "leaked = 'GEMINI_API_KEY' in os.environ\n"
+        "print('__AUDIT_JSON_START__')\n"
+        "print(json.dumps({'1': {'status': 'verified', 'sum': int(df['n'].sum()), 'leaked': leaked}}))\n"
+        "print('__AUDIT_JSON_END__')\n"
+    )
+    res = runner.run_python_code(code, paper_dir=paper_dir)
+    assert res.exit_code == 0
+    assert res.parsed_results["1"]["sum"] == 30
+    assert res.parsed_results["1"]["leaked"] is False
+
+
+def test_sandbox_docker_execution_isolated_network(tmp_path: Path) -> None:
+    """If Docker sandbox image is available, script runs isolated with network disabled."""
+    settings = AuditorSettings(SANDBOX_USE_DOCKER=True)
+    runner = SandboxRunner(settings)
+    paper_dir = tmp_path / "paper"
+    paper_dir.mkdir()
+    (paper_dir / "vals.csv").write_text("x\n2\n4\n", encoding="utf-8")
+
+    code = (
+        "import json, os, socket, pandas as pd\n"
+        "from pathlib import Path\n"
+        "df = pd.read_csv(Path(os.environ['PAPER_DIR']) / 'vals.csv')\n"
+        "net_blocked = False\n"
+        "try:\n"
+        "    socket.create_connection(('1.1.1.1', 80), timeout=1)\n"
+        "except OSError:\n"
+        "    net_blocked = True\n"
+        "print('__AUDIT_JSON_START__')\n"
+        "print(json.dumps({'1': {'mean': float(df['x'].mean()), 'net_blocked': net_blocked}}))\n"
+        "print('__AUDIT_JSON_END__')\n"
+    )
+    res = runner.run_python_code(code, paper_dir=paper_dir)
+    assert res.exit_code == 0
+    assert res.parsed_results["1"]["mean"] == 3.0
+    if res.mode == "docker":
+        assert res.parsed_results["1"]["net_blocked"] is True
+
+
+def test_reproducibility_agent_repair_and_three_states(tmp_path: Path) -> None:
+    """Agent verifies claim via repaired script, runs .py, flags .R, and handles missing data."""
+    paper_dir = tmp_path / "88_Test_Paper"
+    (paper_dir / "data").mkdir(parents=True)
+    (paper_dir / "supplements").mkdir(parents=True)
+    (paper_dir / "data" / "rates.csv").write_text("cases,total\n41,605\n", encoding="utf-8")
+    (paper_dir / "supplements" / "helper.py").write_text("print('author script ok')\n", encoding="utf-8")
+    (paper_dir / "supplements" / "model.R").write_text("x <- 1 + 1\n", encoding="utf-8")
+
+    out_dir = tmp_path / "outputs"
+    ingested = ingest_paper_folder(paper_dir, out_dir)
+
+    claims = ClaimExtractionResult(
+        paper_id="88_Test_Paper",
+        summary_draft="Test summary.",
+        claims=[
+            Claim(
+                claim_id=1,
+                claim_text="Incidence rate was 6.8% (41/605).",
+                claim_type="quantitative",
+                reported_values=["6.8%", "41", "605"],
+                citations=[
+                    Citation(
+                        paper_id="88_Test_Paper",
+                        source_file="paper.pdf",
+                        page=2,
+                        section="Results",
+                        quote="Incidence was 6.8% (41/605).",
+                    )
+                ],
+            ),
+            Claim(
+                claim_id=2,
+                claim_text="Genotype hazard ratio in raw cohort was 1.45.",
+                claim_type="statistical",
+                reported_values=["1.45"],
+                citations=[
+                    Citation(
+                        paper_id="88_Test_Paper",
+                        source_file="paper.pdf",
+                        page=3,
+                        section="Results",
+                        quote="Hazard ratio 1.45.",
+                    )
+                ],
+            ),
+        ],
+    )
+
+    broken_plan = json.dumps(
+        {
+            "verifiable_claim_ids": [1],
+            "unassessable_claims": [
+                {
+                    "claim_id": 2,
+                    "missing_files_or_variables": "Individual participant survival times",
+                    "reason": "Only aggregate CSV counts are provided; raw cohort time-to-event data is absent.",
+                }
+            ],
+            "verification_script": "raise RuntimeError('intentional bug on first attempt')",
+            "not_executed_artifacts": [],
+        }
+    )
+    fixed_script = json.dumps(
+        {
+            "fixed_script": (
+                "import json, os, pandas as pd\n"
+                "from pathlib import Path\n"
+                "df = pd.read_csv(Path(os.environ['PAPER_DIR']) / 'data' / 'rates.csv')\n"
+                "pct = round(float(df.loc[0, 'cases'] / df.loc[0, 'total'] * 100.0), 1)\n"
+                "status = 'verified' if abs(pct - 6.8) <= 0.1 else 'contradicted'\n"
+                "res = {'1': {'status': status, 'recomputed': {'pct': pct}, 'reported': {'pct': 6.8}, "
+                "'source_files': ['data/rates.csv'], 'notes': f'41/605 = {pct}%'}}\n"
+                "print('__AUDIT_JSON_START__')\n"
+                "print(json.dumps(res))\n"
+                "print('__AUDIT_JSON_END__')\n"
+            ),
+            "notes": "Fixed initial crash.",
+        }
+    )
+
+    settings = AuditorSettings(GEMINI_API_KEY="dummy", SANDBOX_USE_DOCKER=False)
+    client = GeminiClient(settings=settings)
+    client._client = SimpleNamespace(models=_QueuedModels([broken_plan, fixed_script]))  # type: ignore[assignment]
+
+    audit = audit_reproducibility(ingested, claims, client, out_dir)
+
+    assert len(audit.sandbox_runs) == 2
+    assert audit.assessments[0].verdict == "Verified"
+    assert audit.assessments[0].recomputed_values["pct"] == 6.8
+    assert audit.assessments[1].verdict == "Cannot be assessed"
+    assert "survival" in (audit.assessments[1].missing_evidence or "").lower()
+
+    verified_targets = {c.target for c in audit.data_and_code_check.verified}
+    not_exec_targets = {c.target for c in audit.data_and_code_check.not_executed}
+    assert "Claim 1" in verified_targets
+    assert "supplements/helper.py" in verified_targets
+    assert "supplements/model.R" in not_exec_targets
+    assert (out_dir / "88_Test_Paper" / "reproducibility_audit.json").is_file()
+    assert (out_dir / "88_Test_Paper" / "verification_script.py").is_file()
+
+
+def test_reproducibility_agent_rejects_rubber_stamp_checks(tmp_path: Path) -> None:
+    """Guardrail downgrades fake 'verified' checks lacking real data files or numeric output."""
+    paper_dir = tmp_path / "77_RubberStamp"
+    (paper_dir / "data").mkdir(parents=True)
+    (paper_dir / "data" / "tiny.csv").write_text("a\n1\n", encoding="utf-8")
+
+    out_dir = tmp_path / "outputs"
+    ingested = ingest_paper_folder(paper_dir, out_dir)
+    claims = ClaimExtractionResult(
+        paper_id="77_RubberStamp",
+        summary_draft="Summary.",
+        claims=[
+            Claim(
+                claim_id=1,
+                claim_text="OR was 1.50.",
+                claim_type="statistical",
+                reported_values=["1.50"],
+                citations=[
+                    Citation(
+                        paper_id="77_RubberStamp",
+                        source_file="paper.pdf",
+                        page=1,
+                        section="Results",
+                        quote="OR was 1.50.",
+                    )
+                ],
+            ),
+            Claim(
+                claim_id=2,
+                claim_text="Mean was 4.2.",
+                claim_type="quantitative",
+                reported_values=["4.2"],
+                citations=[
+                    Citation(
+                        paper_id="77_RubberStamp",
+                        source_file="paper.pdf",
+                        page=2,
+                        section="Results",
+                        quote="Mean was 4.2.",
+                    )
+                ],
+            ),
+        ],
+    )
+
+    rubber_stamp_plan = json.dumps(
+        {
+            "verifiable_claim_ids": [1, 2],
+            "unassessable_claims": [],
+            "verification_script": (
+                "import json\n"
+                "res = {\n"
+                "  '1': {'status': 'verified', 'recomputed': {'or': 1.5}, 'source_files': ['paper.pdf'], 'notes': 'fake'},\n"
+                "  '2': {'status': 'verified', 'recomputed': {'note': 'text match'}, 'source_files': ['data/tiny.csv'], 'notes': 'no math'}\n"
+                "}\n"
+                "print('__AUDIT_JSON_START__')\n"
+                "print(json.dumps(res))\n"
+                "print('__AUDIT_JSON_END__')\n"
+            ),
+            "not_executed_artifacts": [],
+        }
+    )
+
+    settings = AuditorSettings(GEMINI_API_KEY="dummy", SANDBOX_USE_DOCKER=False)
+    client = GeminiClient(settings=settings)
+    client._client = SimpleNamespace(models=_QueuedModels([rubber_stamp_plan]))  # type: ignore[assignment]
+
+    audit = audit_reproducibility(ingested, claims, client, out_dir)
+    assert all(a.verdict == "Cannot be assessed" for a in audit.assessments)
+    assert len(audit.data_and_code_check.verified) == 0
