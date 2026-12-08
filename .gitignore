@@ -1,0 +1,38 @@
+# Secrets & environment
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Competition materials (NEVER redistribute dataset or brief in public repo)
+ai-robotix-hackathon/
+Brief Técnico — AI Robotix Hackathon.pdf
+*.pdf
+!docs/**/*.pdf
+
+# Python / uv / tooling
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Generated audit outputs, scratch & logs
+outputs/
+runs/
+artifacts/
+work/
+tmp/
+*.log
+.DS_Store
+Thumbs.db
+
+# Graphify
+graphify-out/
