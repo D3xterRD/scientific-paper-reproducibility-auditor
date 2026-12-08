@@ -1,0 +1,276 @@
+"""Structured data contracts for the multi-stage paper reproducibility pipeline."""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field, field_validator
+
+# ---------------------------------------------------------------------------
+# Module 1: Ingestion & Indexing Contracts
+# ---------------------------------------------------------------------------
+
+
+class DocumentChunk(BaseModel):
+    """A single indexed text block with exact structural coordinates."""
+
+    chunk_id: str
+    paper_id: str
+    source_file: str
+    page: int | None = None
+    section: str = "Unknown"
+    paragraph_index: int
+    text: str
+    bbox: tuple[float, float, float, float] | None = None
+    block_kind: Literal["paragraph", "heading", "caption", "table_text", "readme"] = "paragraph"
+
+
+class ExtractedTable(BaseModel):
+    """A structured table extracted from a PDF page."""
+
+    table_id: str
+    paper_id: str
+    source_file: str
+    page: int
+    caption: str | None = None
+    headers: list[str] = Field(default_factory=list)
+    rows: list[list[str]] = Field(default_factory=list)
+    markdown: str = ""
+    bbox: tuple[float, float, float, float] | None = None
+
+
+class ExtractedFigure(BaseModel):
+    """An extracted embedded figure or rendered figure page for multimodal review."""
+
+    figure_id: str
+    paper_id: str
+    source_file: str
+    page: int
+    image_path: str
+    width: int
+    height: int
+    kind: Literal["embedded_image", "page_render"] = "embedded_image"
+    caption: str | None = None
+
+
+class PdfInspectionReport(BaseModel):
+    """Per-PDF extraction quality diagnostics (e.g. detecting scanned pages)."""
+
+    source_file: str
+    page_count: int
+    total_chars: int
+    chars_per_page: list[int] = Field(default_factory=list)
+    needs_ocr_pages: list[int] = Field(default_factory=list)
+    parse_error: str | None = None
+
+
+class SheetSummary(BaseModel):
+    """Metadata and bounded preview of a tabular dataset or Excel worksheet."""
+
+    sheet_name: str
+    n_rows: int
+    n_cols: int
+    columns: list[str] = Field(default_factory=list)
+    dtypes: dict[str, str] = Field(default_factory=dict)
+    row_range: str = "0..0"
+    sample_rows: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class RObjectSummary(BaseModel):
+    """Metadata and bounded summary of an object stored inside an .rda/.RData file."""
+
+    name: str
+    r_type: str
+    shape_or_length: str
+    columns: list[str] = Field(default_factory=list)
+    sample_preview: str = ""
+
+
+FileCategory = Literal[
+    "csv",
+    "tsv",
+    "xlsx",
+    "xls",
+    "rda",
+    "rd_doc",
+    "python_script",
+    "r_script",
+    "pdf",
+    "markdown",
+    "text",
+    "json",
+    "other",
+]
+
+
+class DataFileEntry(BaseModel):
+    """Manifest entry describing any file in data/, supplements/, or paper root."""
+
+    file_id: str
+    rel_path: str
+    directory_role: Literal["root", "data", "supplements", "other"]
+    file_type: FileCategory
+    size_bytes: int
+    sha256: str
+    sheets: list[SheetSummary] = Field(default_factory=list)
+    r_objects: list[RObjectSummary] = Field(default_factory=list)
+    line_count: int | None = None
+    line_range: str | None = None
+    preview_lines: list[str] = Field(default_factory=list)
+    pdf_report: PdfInspectionReport | None = None
+    parse_error: str | None = None
+
+
+class IngestedPaper(BaseModel):
+    """Complete deterministic index for a single paper folder (Module 1 output)."""
+
+    paper_id: str
+    paper_dir: str
+    primary_pdf: str | None = None
+    readme_text: str | None = None
+    pdf_reports: list[PdfInspectionReport] = Field(default_factory=list)
+    chunks: list[DocumentChunk] = Field(default_factory=list)
+    tables: list[ExtractedTable] = Field(default_factory=list)
+    figures: list[ExtractedFigure] = Field(default_factory=list)
+    data_manifest: list[DataFileEntry] = Field(default_factory=list)
+    ingest_warnings: list[str] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Downstream Pipeline Contracts (Modules 2 - 6)
+# ---------------------------------------------------------------------------
+
+
+class Citation(BaseModel):
+    """Exact traceable pointer into indexed paper text, tables, figures, or files."""
+
+    paper_id: str
+    source_file: str
+    chunk_id: str | None = None
+    page: int | None = None
+    section: str | None = None
+    paragraph_index: int | None = None
+    table_id: str | None = None
+    figure_id: str | None = None
+    line_range: str | None = None
+    quote: str = ""
+
+
+class Claim(BaseModel):
+    """Numbered verifiable claim extracted from the paper."""
+
+    claim_id: int = Field(ge=1)
+    claim_text: str
+    claim_type: Literal["quantitative", "statistical", "methodological", "qualitative"]
+    reported_values: list[str] = Field(default_factory=list)
+    citations: list[Citation] = Field(default_factory=list)
+
+
+Verdict = Literal["Verified", "Contradicted", "Cannot be assessed"]
+
+
+class EvidenceAssessment(BaseModel):
+    """Audit verdict for a single numbered claim."""
+
+    claim_id: int = Field(ge=1)
+    verdict: Verdict
+    rationale: str
+    citations: list[Citation] = Field(default_factory=list)
+    recomputed_values: dict[str, Any] = Field(default_factory=dict)
+    missing_evidence: str | None = None
+
+
+class CheckEntry(BaseModel):
+    """Single item under Data and code check."""
+
+    target: str
+    status: Literal["verified", "failed", "not_executed"]
+    details: str
+    script_path: str | None = None
+    stdout_excerpt: str | None = None
+    stderr_excerpt: str | None = None
+    citations: list[Citation] = Field(default_factory=list)
+
+
+class DataAndCodeCheck(BaseModel):
+    """Three-state verification summary for tables, supplements, and code."""
+
+    verified: list[CheckEntry] = Field(default_factory=list)
+    failed: list[CheckEntry] = Field(default_factory=list)
+    not_executed: list[CheckEntry] = Field(default_factory=list)
+
+
+class ReportingGaps(BaseModel):
+    """Strictly separates documented errors/issues from missing information."""
+
+    documented_problems: list[str] = Field(default_factory=list)
+    missing_information: list[str] = Field(default_factory=list)
+
+
+EditorialDecision = Literal["Accept", "Minor revision", "Major revision", "Reject"]
+ConfidenceLevel = Literal["High", "Medium", "Low"]
+
+
+class EditorialRecommendation(BaseModel):
+    """Final recommendation with explicit confidence level."""
+
+    decision: EditorialDecision
+    confidence: ConfidenceLevel
+    justification: str
+
+
+class PaperDossier(BaseModel):
+    """Mandatory 7-section structured dossier for a single paper."""
+
+    paper_id: str
+    summary: str
+    main_claims: list[Claim]
+    evidence_check: list[EvidenceAssessment]
+    data_and_code_check: DataAndCodeCheck
+    reporting_gaps: ReportingGaps
+    questions_for_authors: list[str]
+    recommendation: EditorialRecommendation
+
+    @field_validator("summary")
+    @classmethod
+    def summary_word_limit(cls, value: str) -> str:
+        """Enforce the strict 150-word ceiling on the dossier summary."""
+        words = value.split()
+        if len(words) > 150:
+            raise ValueError(f"Summary exceeds 150 words ({len(words)} words).")
+        return value
+
+
+class CollectionSummary(BaseModel):
+    """Cross-paper synthesis across all audited dossiers."""
+
+    paper_ids: list[str]
+    contradictory_findings: list[str] = Field(default_factory=list)
+    shared_datasets_or_domains: list[str] = Field(default_factory=list)
+    additional_evidence_needed: list[str] = Field(default_factory=list)
+    synthesis_markdown: str = ""
+
+
+class ModelRunRecord(BaseModel):
+    """Tracks model, version, token usage, latency, and estimated cost."""
+
+    stage: str
+    paper_id: str | None = None
+    provider: str
+    model: str
+    input_tokens: int = 0
+    output_tokens: int = 0
+    total_tokens: int = 0
+    duration_seconds: float = 0.0
+    estimated_cost_usd: float = 0.0
+
+
+class RunReport(BaseModel):
+    """Aggregated telemetry for README / Writeup Run details."""
+
+    run_id: str
+    started_at_iso: str
+    finished_at_iso: str | None = None
+    total_duration_seconds: float = 0.0
+    total_estimated_cost_usd: float = 0.0
+    records: list[ModelRunRecord] = Field(default_factory=list)
