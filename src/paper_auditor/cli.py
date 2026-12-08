@@ -7,11 +7,20 @@ import sys
 from pathlib import Path
 
 from paper_auditor.claim_extractor import extract_claims
+from paper_auditor.collection_synthesizer import synthesize_collection
 from paper_auditor.config import AuditorSettings, load_settings
+from paper_auditor.dossier_writer import write_dossier
+from paper_auditor.figure_table_auditor import audit_figures_and_tables
 from paper_auditor.ingestor import ingest_paper_folder
 from paper_auditor.llm_client import GeminiClient
 from paper_auditor.reproducibility_agent import audit_reproducibility
-from paper_auditor.schemas import ClaimExtractionResult, IngestedPaper
+from paper_auditor.schemas import (
+    ClaimExtractionResult,
+    FigureTableAuditResult,
+    IngestedPaper,
+    PaperDossier,
+    ReproducibilityAuditResult,
+)
 from paper_auditor.telemetry import TelemetryTracker
 
 
@@ -50,6 +59,34 @@ def _load_or_extract_claims(
     if not force and cached.is_file():
         return ClaimExtractionResult.model_validate_json(cached.read_text(encoding="utf-8"))
     return extract_claims(ingested, llm_client, output_dir)
+
+
+def _load_or_audit_repro(
+    ingested: IngestedPaper,
+    claims: ClaimExtractionResult,
+    llm_client: GeminiClient,
+    output_dir: Path,
+    *,
+    force: bool = False,
+) -> ReproducibilityAuditResult:
+    cached = output_dir.resolve() / ingested.paper_id / "reproducibility_audit.json"
+    if not force and cached.is_file():
+        return ReproducibilityAuditResult.model_validate_json(cached.read_text(encoding="utf-8"))
+    return audit_reproducibility(ingested, claims, llm_client, output_dir)
+
+
+def _load_or_audit_figures(
+    ingested: IngestedPaper,
+    claims: ClaimExtractionResult,
+    llm_client: GeminiClient,
+    output_dir: Path,
+    *,
+    force: bool = False,
+) -> FigureTableAuditResult:
+    cached = output_dir.resolve() / ingested.paper_id / "figure_table_audit.json"
+    if not force and cached.is_file():
+        return FigureTableAuditResult.model_validate_json(cached.read_text(encoding="utf-8"))
+    return audit_figures_and_tables(ingested, claims, llm_client, output_dir)
 
 
 def _cmd_ingest(target: Path, output_dir: Path) -> int:
@@ -132,6 +169,75 @@ def _cmd_audit_repro(
     return 0
 
 
+def _cmd_audit_figures(
+    target: Path, output_dir: Path, settings: AuditorSettings, *, force: bool
+) -> int:
+    tracker = TelemetryTracker()
+    llm_client = GeminiClient(settings=settings, tracker=tracker)
+    paper_dirs = _resolve_paper_dirs(target)
+    if not paper_dirs:
+        print(f"No paper directories found under: {target}", file=sys.stderr)
+        return 1
+
+    for pdir in paper_dirs:
+        ingested = _load_or_ingest(pdir, output_dir, tracker, force=force)
+        claims = _load_or_extract_claims(ingested, llm_client, output_dir, force=force)
+        fig_res = audit_figures_and_tables(ingested, claims, llm_client, output_dir)
+        print(
+            f"[figures] {ingested.paper_id}: attached={len(fig_res.inspected_figure_ids)} "
+            f"findings={len(fig_res.findings)} contradictions={len(fig_res.claim_contradictions)}"
+        )
+
+    report_path = tracker.write_json(output_dir / "figures_run_report.json")
+    print(f"Telemetry written to {report_path.as_posix()}")
+    return 0
+
+
+def _cmd_run(
+    target: Path, output_dir: Path, settings: AuditorSettings, *, force: bool
+) -> int:
+    tracker = TelemetryTracker()
+    llm_client = GeminiClient(settings=settings, tracker=tracker)
+    paper_dirs = _resolve_paper_dirs(target)
+    if not paper_dirs:
+        print(f"No paper directories found under: {target}", file=sys.stderr)
+        return 1
+
+    dossiers: list[PaperDossier] = []
+    for pdir in paper_dirs:
+        ingested = _load_or_ingest(pdir, output_dir, tracker, force=force)
+        claims = _load_or_extract_claims(ingested, llm_client, output_dir, force=force)
+        repro = _load_or_audit_repro(ingested, claims, llm_client, output_dir, force=force)
+        fig_audit = _load_or_audit_figures(ingested, claims, llm_client, output_dir, force=force)
+        dossier, md_path = write_dossier(
+            ingested, claims, repro, fig_audit, llm_client, output_dir
+        )
+        dossiers.append(dossier)
+        v = sum(1 for a in dossier.evidence_check if a.verdict == "Verified")
+        c = sum(1 for a in dossier.evidence_check if a.verdict == "Contradicted")
+        u = sum(1 for a in dossier.evidence_check if a.verdict == "Cannot be assessed")
+        print(
+            f"[dossier] {dossier.paper_id}: V={v} C={c} U={u} | "
+            f"{dossier.recommendation.decision} ({dossier.recommendation.confidence}) -> {md_path.name}"
+        )
+
+    if len(dossiers) >= 2:
+        col_summary, col_path = synthesize_collection(dossiers, llm_client, output_dir)
+        print(
+            f"[collection] papers={len(col_summary.paper_ids)} "
+            f"conflicts={len(col_summary.contradictory_findings)} "
+            f"shared={len(col_summary.shared_datasets_or_domains)} -> {col_path.name}"
+        )
+
+    report_path = tracker.write_json(output_dir / "run_report.json")
+    report = tracker.report
+    print(
+        f"Run complete in {report.total_duration_seconds}s | "
+        f"est_cost=${report.total_estimated_cost_usd:.6f} | report={report_path.as_posix()}"
+    )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Create top-level CLI argument parser."""
     parser = argparse.ArgumentParser(
@@ -144,6 +250,8 @@ def build_parser() -> argparse.ArgumentParser:
         ("ingest", "Run Module 1 deterministic ingestion."),
         ("extract-claims", "Run Module 2 claim extraction (ingests if needed)."),
         ("audit-repro", "Run Modules 1-3 reproducibility audit inside isolated sandbox."),
+        ("audit-figures", "Run Module 4 multimodal figure/table consistency audit."),
+        ("run", "Run full Modules 1-6 end-to-end audit pipeline."),
     ):
         sub_p = sub.add_parser(cmd_name, help=help_text)
         sub_p.add_argument("target", type=Path, help="Paper directory or collection root directory.")
@@ -169,6 +277,10 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_extract_claims(args.target, out_dir, settings, force=bool(args.force))
     if args.command == "audit-repro":
         return _cmd_audit_repro(args.target, out_dir, settings, force=bool(args.force))
+    if args.command == "audit-figures":
+        return _cmd_audit_figures(args.target, out_dir, settings, force=bool(args.force))
+    if args.command == "run":
+        return _cmd_run(args.target, out_dir, settings, force=bool(args.force))
     return 1
 
 

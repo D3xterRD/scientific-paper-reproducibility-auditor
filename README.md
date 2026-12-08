@@ -7,9 +7,9 @@ Autonomous multi-stage reproducibility auditing pipeline built for the **AI Robo
 1. **Module 1 — `ingestor`** (`src/paper_auditor/ingestor.py`): Deterministic extraction of `paper.pdf` and supplementary PDFs with `(source_file, page, section, paragraph_index, bbox)` coordinates, table parsing (`pymupdf` + `pdfplumber` fallback), figure/vector-page rendering, and a SHA-256 manifest across `data/` and `supplements/` (`.csv`, `.tsv`, `.xlsx`, `.xls`, `.rda`, `.Rd`, `.py`, `.R`).
 2. **Module 2 — `claim_extractor`** (`src/paper_auditor/claim_extractor.py`): Extracts numbered quantitative/statistical/methodological claims anchored deterministically to verified `chunk_id` / `table_id` / `figure_id` coordinates.
 3. **Module 3 — `reproducibility_agent` & `sandbox`** (`src/paper_auditor/reproducibility_agent.py`, `src/paper_auditor/sandbox.py`): Generates and runs Python verification scripts inside an isolated no-network, read-only Docker container (`docker/Dockerfile.sandbox`) or stripped subprocess, logs real `stdout`/`stderr`, and assigns `Cannot be assessed` when raw inputs are absent.
-4. **Module 4 — `figure_table_auditor`** *(planned)*: Cross-checks text numbers against extracted tables and multimodal figure images.
-5. **Module 5 — `dossier_writer`** *(planned)*: Generates the 7-section Markdown/JSON dossier with a deterministic validator enforcing the 150-word `Summary` cap, citation existence, and `run_report.json` telemetry.
-6. **Module 6 — `collection_synthesizer`** *(planned)*: Produces `collection_summary.md` across all audited papers.
+4. **Module 4 — `figure_table_auditor`** (`src/paper_auditor/figure_table_auditor.py`): Inspects extracted figure images multimodally and cross-checks text claims against PDF tables, captions, and published corrections to surface internal contradictions even without raw data.
+5. **Module 5 — `dossier_writer`** (`src/paper_auditor/dossier_writer.py`): Assembles the mandatory 7-section `dossier.md` / `dossier.json` and runs `validate_dossier`, a deterministic Python gate that blocks output if `Summary > 150` words, any mandatory section is missing, or any `Verified`/`Contradicted` verdict lacks a valid index citation.
+6. **Module 6 — `collection_synthesizer`** (`src/paper_auditor/collection_synthesizer.py`): Consumes only structured `dossier.json` and manifest SHA-256 digests to synthesize `collection_summary.md` / `collection_summary.json` across all audited papers.
 
 ## Setup & Installation
 
@@ -41,9 +41,16 @@ Set your API key via environment variables (or copy `.env.example` to `.env`, wh
 Run pipeline stages on a single paper folder or an entire collection directory:
 
 ```powershell
+.venv\Scripts\paper-auditor.exe run <path-to-collection-or-paper> --out outputs
+```
+
+Or execute individual stages (`ingest`, `extract-claims`, `audit-repro`, `audit-figures`):
+
+```powershell
 .venv\Scripts\paper-auditor.exe ingest <path-to-collection-or-paper> --out outputs
 .venv\Scripts\paper-auditor.exe extract-claims <path-to-collection-or-paper> --out outputs
 .venv\Scripts\paper-auditor.exe audit-repro <path-to-collection-or-paper> --out outputs
+.venv\Scripts\paper-auditor.exe audit-figures <path-to-collection-or-paper> --out outputs
 ```
 
 Run tests and static checks:
