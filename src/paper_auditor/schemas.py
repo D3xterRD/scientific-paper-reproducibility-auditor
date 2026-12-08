@@ -251,6 +251,36 @@ class CollectionSummary(BaseModel):
     synthesis_markdown: str = ""
 
 
+class ClaimExtractionResult(BaseModel):
+    """Output artifact from Module 2 (claim_extractor)."""
+
+    paper_id: str
+    summary_draft: str
+    claims: list[Claim] = Field(default_factory=list)
+
+
+class SandboxExecutionResult(BaseModel):
+    """Captured execution details from an isolated Python sandbox run."""
+
+    mode: Literal["docker", "subprocess"]
+    exit_code: int
+    timed_out: bool = False
+    duration_seconds: float = 0.0
+    stdout: str = ""
+    stderr: str = ""
+    parsed_results: dict[str, Any] = Field(default_factory=dict)
+
+
+class ReproducibilityAuditResult(BaseModel):
+    """Output artifact from Module 3 (reproducibility_agent)."""
+
+    paper_id: str
+    assessments: list[EvidenceAssessment] = Field(default_factory=list)
+    data_and_code_check: DataAndCodeCheck = Field(default_factory=DataAndCodeCheck)
+    verification_script: str = ""
+    sandbox_runs: list[SandboxExecutionResult] = Field(default_factory=list)
+
+
 class ModelRunRecord(BaseModel):
     """Tracks model, version, token usage, latency, and estimated cost."""
 

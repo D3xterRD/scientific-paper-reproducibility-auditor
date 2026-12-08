@@ -48,7 +48,9 @@ class AuditorSettings(BaseSettings):
 
     sandbox_timeout_seconds: int = Field(default=30, alias="SANDBOX_TIMEOUT_SECONDS")
     sandbox_use_docker: bool = Field(default=True, alias="SANDBOX_USE_DOCKER")
-    sandbox_docker_image: str = Field(default="python:3.12-slim", alias="SANDBOX_DOCKER_IMAGE")
+    sandbox_docker_image: str = Field(
+        default="paper-auditor-sandbox:latest", alias="SANDBOX_DOCKER_IMAGE"
+    )
 
     output_dir: Path = Field(default=Path("outputs"), alias="AUDITOR_OUTPUT_DIR")
 
