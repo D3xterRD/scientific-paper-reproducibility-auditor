@@ -247,6 +247,7 @@ class CollectionSummary(BaseModel):
     paper_ids: list[str]
     contradictory_findings: list[str] = Field(default_factory=list)
     shared_datasets_or_domains: list[str] = Field(default_factory=list)
+    shared_file_hashes: list[str] = Field(default_factory=list)
     additional_evidence_needed: list[str] = Field(default_factory=list)
     synthesis_markdown: str = ""
 
@@ -279,6 +280,37 @@ class ReproducibilityAuditResult(BaseModel):
     data_and_code_check: DataAndCodeCheck = Field(default_factory=DataAndCodeCheck)
     verification_script: str = ""
     sandbox_runs: list[SandboxExecutionResult] = Field(default_factory=list)
+
+
+class ConsistencyFinding(BaseModel):
+    """Internal text vs table/figure/correction finding from Module 4."""
+
+    finding_id: str
+    kind: Literal["contradiction", "consistency_verified", "reporting_issue", "ocr_clarification"]
+    severity: Literal["high", "medium", "low"] = "medium"
+    related_claim_ids: list[int] = Field(default_factory=list)
+    description: str
+    citations: list[Citation] = Field(default_factory=list)
+
+
+class ClaimVisualUpdate(BaseModel):
+    """Module 4 contradiction update against an extracted claim."""
+
+    claim_id: int = Field(ge=1)
+    new_verdict: Literal["Contradicted"] = "Contradicted"
+    rationale: str
+    citations: list[Citation] = Field(default_factory=list)
+
+
+class FigureTableAuditResult(BaseModel):
+    """Output artifact from Module 4 (figure_table_auditor)."""
+
+    paper_id: str
+    inspected_figure_ids: list[str] = Field(default_factory=list)
+    findings: list[ConsistencyFinding] = Field(default_factory=list)
+    claim_contradictions: list[ClaimVisualUpdate] = Field(default_factory=list)
+    documented_problems: list[str] = Field(default_factory=list)
+    missing_information: list[str] = Field(default_factory=list)
 
 
 class ModelRunRecord(BaseModel):
