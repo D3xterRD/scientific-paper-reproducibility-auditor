@@ -1,0 +1,480 @@
+"""Module 5: Structured 7-section dossier assembly and deterministic guardrail validator."""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+from pydantic import BaseModel, Field
+
+from paper_auditor.llm_client import GeminiClient
+from paper_auditor.schemas import (
+    CheckEntry,
+    Citation,
+    Claim,
+    ClaimExtractionResult,
+    ConfidenceLevel,
+    DataAndCodeCheck,
+    EditorialDecision,
+    EditorialRecommendation,
+    EvidenceAssessment,
+    FigureTableAuditResult,
+    IngestedPaper,
+    PaperDossier,
+    ReportingGaps,
+    ReproducibilityAuditResult,
+)
+
+MANDATORY_SECTION_HEADERS: tuple[str, ...] = (
+    "## 1. Summary",
+    "## 2. Main claims",
+    "## 3. Evidence check",
+    "## 4. Data and code check",
+    "## 5. Reporting gaps",
+    "## 6. Questions for the authors",
+    "## 7. Recommendation",
+)
+
+
+class DossierValidationError(ValueError):
+    """Raised when a generated dossier violates hard schema, word-limit, or citation rules."""
+
+
+class _DossierNarrative(BaseModel):
+    """Structured LLM synthesis derived strictly from verified audit artifacts."""
+
+    summary: str
+    documented_problems: list[str] = Field(default_factory=list)
+    missing_information: list[str] = Field(default_factory=list)
+    questions_for_authors: list[str] = Field(default_factory=list)
+    decision: EditorialDecision
+    confidence: ConfidenceLevel
+    justification: str
+
+
+class _ShortSummary(BaseModel):
+    summary: str
+
+
+def _merge_assessments_and_checks(
+    claims: list[Claim],
+    repro: ReproducibilityAuditResult,
+    fig_audit: FigureTableAuditResult,
+) -> tuple[list[EvidenceAssessment], DataAndCodeCheck]:
+    """Combine Module 3 data/code audits with Module 4 visual/table contradictions."""
+    by_id: dict[int, EvidenceAssessment] = {a.claim_id: a.model_copy(deep=True) for a in repro.assessments}
+    data_check = repro.data_and_code_check.model_copy(deep=True)
+
+    for contra in fig_audit.claim_contradictions:
+        existing = by_id.get(contra.claim_id)
+        if existing is None:
+            by_id[contra.claim_id] = EvidenceAssessment(
+                claim_id=contra.claim_id,
+                verdict="Contradicted",
+                rationale=contra.rationale,
+                citations=list(contra.citations),
+            )
+        else:
+            existing.verdict = "Contradicted"
+            if contra.rationale not in existing.rationale:
+                existing.rationale = f"{existing.rationale} | Figure/Table audit: {contra.rationale}".strip(
+                    " |"
+                )
+            seen = {(c.chunk_id, c.table_id, c.figure_id, c.source_file) for c in existing.citations}
+            for cite in contra.citations:
+                key = (cite.chunk_id, cite.table_id, cite.figure_id, cite.source_file)
+                if key not in seen:
+                    seen.add(key)
+                    existing.citations.append(cite)
+
+        data_check.failed.append(
+            CheckEntry(
+                target=f"Claim {contra.claim_id} (Figure/Table check)",
+                status="failed",
+                details=contra.rationale,
+                citations=list(contra.citations),
+            )
+        )
+
+    ordered: list[EvidenceAssessment] = []
+    for claim in claims:
+        if claim.claim_id in by_id:
+            ordered.append(by_id[claim.claim_id])
+        else:
+            ordered.append(
+                EvidenceAssessment(
+                    claim_id=claim.claim_id,
+                    verdict="Cannot be assessed",
+                    rationale="No verification evidence produced for this claim.",
+                    citations=list(claim.citations),
+                    missing_evidence="Missing evaluation record.",
+                )
+            )
+
+    for finding in fig_audit.findings:
+        if finding.kind == "consistency_verified" and finding.citations:
+            data_check.verified.append(
+                CheckEntry(
+                    target=f"Internal consistency ({finding.finding_id})",
+                    status="verified",
+                    details=finding.description,
+                    citations=finding.citations,
+                )
+            )
+        elif finding.kind == "contradiction" and not finding.related_claim_ids:
+            data_check.failed.append(
+                CheckEntry(
+                    target=f"Internal contradiction ({finding.finding_id})",
+                    status="failed",
+                    details=finding.description,
+                    citations=finding.citations,
+                )
+            )
+
+    return ordered, data_check
+
+
+def _dedupe_nonempty(items: list[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items:
+        clean = re.sub(r"\s+", " ", item).strip()
+        if not clean:
+            continue
+        norm = clean.lower()
+        if norm not in seen:
+            seen.add(norm)
+            out.append(clean)
+    return out
+
+
+def _format_citation(cite: Citation) -> str:
+    loc_parts = [f"paper_id={cite.paper_id}", f"file={cite.source_file}"]
+    if cite.page is not None:
+        loc_parts.append(f"p.{cite.page}")
+    if cite.section:
+        loc_parts.append(f"sec={cite.section}")
+    if cite.paragraph_index is not None:
+        loc_parts.append(f"para={cite.paragraph_index}")
+    if cite.chunk_id:
+        loc_parts.append(f"chunk={cite.chunk_id}")
+    if cite.table_id:
+        loc_parts.append(f"table={cite.table_id}")
+    if cite.figure_id:
+        loc_parts.append(f"figure={cite.figure_id}")
+    if cite.line_range:
+        loc_parts.append(f"lines={cite.line_range}")
+    prefix = "[" + " | ".join(loc_parts) + "]"
+    quote = cite.quote.strip()
+    return f'{prefix} — "{quote}"' if quote else prefix
+
+
+def render_dossier_markdown(dossier: PaperDossier) -> str:
+    """Render the mandatory 7-section dossier Markdown deterministically."""
+    lines: list[str] = [f"# Reproducibility Audit Dossier: {dossier.paper_id}", ""]
+
+    lines.append("## 1. Summary")
+    lines.append(dossier.summary.strip())
+    lines.append("")
+
+    lines.append("## 2. Main claims")
+    for claim in dossier.main_claims:
+        vals = f" *(reported: {', '.join(claim.reported_values)})*" if claim.reported_values else ""
+        lines.append(f"{claim.claim_id}. **[{claim.claim_type}]** {claim.claim_text}{vals}")
+    lines.append("")
+
+    lines.append("## 3. Evidence check")
+    for assess in dossier.evidence_check:
+        lines.append(f"### Claim {assess.claim_id} — **{assess.verdict}**")
+        lines.append(f"- **Rationale:** {assess.rationale}")
+        if assess.recomputed_values:
+            lines.append(
+                f"- **Recomputed / Checked values:** `{json.dumps(assess.recomputed_values, ensure_ascii=False)}`"
+            )
+        if assess.missing_evidence:
+            lines.append(f"- **Missing evidence:** {assess.missing_evidence}")
+        if assess.citations:
+            lines.append("- **Citations:**")
+            for cite in assess.citations:
+                lines.append(f"  - {_format_citation(cite)}")
+        else:
+            lines.append("- **Citations:** None available in provided artifacts.")
+        lines.append("")
+
+    lines.append("## 4. Data and code check")
+    for subheading, entries in (
+        ("### Verified", dossier.data_and_code_check.verified),
+        ("### Failed", dossier.data_and_code_check.failed),
+        ("### Not executed", dossier.data_and_code_check.not_executed),
+    ):
+        lines.append(subheading)
+        if not entries:
+            lines.append("- None.")
+        else:
+            for item in entries:
+                lines.append(f"- **{item.target}**: {item.details}")
+                if item.stdout_excerpt:
+                    lines.append(f"  - `stdout`: `{item.stdout_excerpt.strip()[:250]}`")
+                if item.stderr_excerpt:
+                    lines.append(f"  - `stderr`: `{item.stderr_excerpt.strip()[:250]}`")
+                for cite in item.citations[:3]:
+                    lines.append(f"  - {_format_citation(cite)}")
+        lines.append("")
+
+    lines.append("## 5. Reporting gaps")
+    lines.append("### Documented problems")
+    if dossier.reporting_gaps.documented_problems:
+        for prob in dossier.reporting_gaps.documented_problems:
+            lines.append(f"- {prob}")
+    else:
+        lines.append("- No explicit documented errors or contradictions identified.")
+    lines.append("")
+    lines.append("### Missing information")
+    if dossier.reporting_gaps.missing_information:
+        for miss in dossier.reporting_gaps.missing_information:
+            lines.append(f"- {miss}")
+    else:
+        lines.append("- No missing information reported.")
+    lines.append("")
+
+    lines.append("## 6. Questions for the authors")
+    if dossier.questions_for_authors:
+        for idx, q in enumerate(dossier.questions_for_authors, start=1):
+            lines.append(f"{idx}. {q}")
+    else:
+        lines.append("1. No open technical questions identified.")
+    lines.append("")
+
+    lines.append("## 7. Recommendation")
+    lines.append(f"- **Decision:** {dossier.recommendation.decision}")
+    lines.append(f"- **Confidence:** {dossier.recommendation.confidence}")
+    lines.append(f"- **Justification:** {dossier.recommendation.justification}")
+    lines.append("")
+
+    return "\n".join(lines)
+
+
+def validate_dossier(
+    dossier: PaperDossier,
+    markdown: str,
+    ingested: IngestedPaper,
+) -> None:
+    """Deterministically enforce word limits, section completeness, and citation integrity."""
+    errors: list[str] = []
+
+    # 1. Summary word limit check (both model and rendered Markdown section)
+    summary_words = len(dossier.summary.split())
+    if summary_words > 150 or summary_words == 0:
+        errors.append(f"Summary word count must be 1..150, got {summary_words}.")
+
+    sec1_match = re.search(
+        r"## 1\. Summary\s+(.*?)\s+## 2\. Main claims",
+        markdown,
+        re.DOTALL,
+    )
+    if sec1_match:
+        rendered_words = len(sec1_match.group(1).split())
+        if rendered_words > 150:
+            errors.append(f"Rendered Summary exceeds 150 words ({rendered_words} words).")
+
+    # 2. All 7 mandatory sections present in exact order
+    last_pos = -1
+    for header in MANDATORY_SECTION_HEADERS:
+        pos = markdown.find(header)
+        if pos == -1:
+            errors.append(f"Missing mandatory section header: {header}")
+        elif pos < last_pos:
+            errors.append(f"Section header out of order: {header}")
+        else:
+            last_pos = pos
+
+    # 3. Strictly separated Reporting gaps subsections
+    if "### Documented problems" not in markdown or "### Missing information" not in markdown:
+        errors.append("Reporting gaps must explicitly separate Documented problems and Missing information.")
+
+    # 4. Every Main claim has an Evidence check entry
+    claim_ids = {c.claim_id for c in dossier.main_claims}
+    assessed_ids = {a.claim_id for a in dossier.evidence_check}
+    if claim_ids != assessed_ids:
+        errors.append(f"Evidence check mismatch vs Main claims: claims={claim_ids}, assessed={assessed_ids}")
+
+    # 5. Valid index sets for Verified / Contradicted citation verification
+    valid_chunks = {c.chunk_id for c in ingested.chunks}
+    valid_tables = {t.table_id for t in ingested.tables}
+    valid_figures = {f.figure_id for f in ingested.figures}
+    valid_files: set[str] = {e.rel_path for e in ingested.data_manifest}
+    if ingested.primary_pdf:
+        valid_files.add(ingested.primary_pdf)
+    if ingested.readme_text is not None:
+        valid_files.add("README.md")
+
+    for assess in dossier.evidence_check:
+        if assess.verdict in {"Verified", "Contradicted"}:
+            if not assess.citations:
+                errors.append(
+                    f"Claim {assess.claim_id} has verdict {assess.verdict} without any citation."
+                )
+                continue
+            has_verified_anchor = False
+            for cite in assess.citations:
+                if cite.paper_id != ingested.paper_id:
+                    errors.append(
+                        f"Claim {assess.claim_id} citation paper_id {cite.paper_id!r} != {ingested.paper_id!r}."
+                    )
+                if cite.source_file not in valid_files:
+                    errors.append(
+                        f"Claim {assess.claim_id} cites non-existent file {cite.source_file!r}."
+                    )
+                    continue
+                if cite.chunk_id is not None and cite.chunk_id not in valid_chunks:
+                    errors.append(
+                        f"Claim {assess.claim_id} cites non-existent chunk_id {cite.chunk_id!r}."
+                    )
+                    continue
+                if cite.table_id is not None and cite.table_id not in valid_tables:
+                    errors.append(
+                        f"Claim {assess.claim_id} cites non-existent table_id {cite.table_id!r}."
+                    )
+                    continue
+                if cite.figure_id is not None and cite.figure_id not in valid_figures:
+                    errors.append(
+                        f"Claim {assess.claim_id} cites non-existent figure_id {cite.figure_id!r}."
+                    )
+                    continue
+                has_verified_anchor = True
+
+            if not has_verified_anchor:
+                errors.append(
+                    f"Claim {assess.claim_id} ({assess.verdict}) has zero valid index citations."
+                )
+
+    if errors:
+        raise DossierValidationError("Dossier validation failed:\n- " + "\n- ".join(errors))
+
+
+def _build_synthesis_prompt(
+    ingested: IngestedPaper,
+    claims_result: ClaimExtractionResult,
+    assessments: list[EvidenceAssessment],
+    data_check: DataAndCodeCheck,
+    fig_audit: FigureTableAuditResult,
+) -> str:
+    verdict_lines = [
+        f"Claim {a.claim_id}: {a.verdict} — {a.rationale} (missing={a.missing_evidence})"
+        for a in assessments
+    ]
+    finding_lines = [
+        f"[{f.kind} | {f.severity}] {f.description}" for f in fig_audit.findings
+    ]
+    failed_lines = [f"{c.target}: {c.details}" for c in data_check.failed]
+    not_exec_lines = [f"{c.target}: {c.details}" for c in data_check.not_executed]
+
+    return (
+        f"PAPER_ID: {ingested.paper_id}\n\n"
+        f"DRAFT SUMMARY:\n{claims_result.summary_draft}\n\n"
+        "VERDICT SUMMARY:\n" + "\n".join(verdict_lines) + "\n\n"
+        "DATA/CODE FAILED CHECKS:\n" + ("\n".join(failed_lines) or "None") + "\n\n"
+        "DATA/CODE NOT EXECUTED:\n" + ("\n".join(not_exec_lines) or "None") + "\n\n"
+        "FIGURE/TABLE AUDIT FINDINGS:\n" + ("\n".join(finding_lines) or "None") + "\n\n"
+        f"DOCUMENTED PROBLEMS SO FAR: {fig_audit.documented_problems}\n"
+        f"MISSING INFORMATION SO FAR: {fig_audit.missing_information}\n"
+        f"INGEST WARNINGS: {ingested.ingest_warnings}\n\n"
+        "INSTRUCTIONS:\n"
+        "1. Write 'summary' stating what the paper claims in STRICTLY <= 125 WORDS (never exceed 150 words).\n"
+        "2. Populate 'documented_problems' strictly with any NEW concrete errors, errata, "
+        "contradictions, or caveats NOT already listed in DOCUMENTED PROBLEMS SO FAR.\n"
+        "3. Populate 'missing_information' strictly with any NEW absent raw data, missing code, "
+        "or unreported parameters NOT already listed in MISSING INFORMATION SO FAR.\n"
+        "4. Write 3 to 7 concrete technical 'questions_for_authors' grounded in the gaps/discrepancies.\n"
+        "5. Choose editorial 'decision' ('Accept'|'Minor revision'|'Major revision'|'Reject') and "
+        "'confidence' ('High'|'Medium'|'Low') with a concise 'justification'.\n"
+    )
+
+
+def write_dossier(
+    ingested: IngestedPaper,
+    claims_result: ClaimExtractionResult,
+    repro_audit: ReproducibilityAuditResult,
+    fig_audit: FigureTableAuditResult,
+    llm_client: GeminiClient,
+    output_root: Path,
+) -> tuple[PaperDossier, Path]:
+    """Assemble, validate, and persist a paper's 7-section dossier (JSON + Markdown)."""
+    assessments, data_check = _merge_assessments_and_checks(
+        claims_result.claims, repro_audit, fig_audit
+    )
+
+    narrative = llm_client.generate_structured(
+        stage="dossier_synthesis",
+        prompt=_build_synthesis_prompt(
+            ingested, claims_result, assessments, data_check, fig_audit
+        ),
+        response_model=_DossierNarrative,
+        system_instruction=(
+            "You are an exacting scientific peer-review editor. Synthesize strictly from the "
+            "verified audit artifacts. Keep summary under 125 words and never invent evidence."
+        ),
+        model=llm_client.settings.gemini_fast_model,
+        paper_id=ingested.paper_id,
+    )
+
+    summary_text = re.sub(r"\s+", " ", narrative.summary).strip()
+    if len(summary_text.split()) > 150:
+        shortened = llm_client.generate_structured(
+            stage="dossier_summary_compress",
+            prompt=(
+                f"Shorten the following summary to strictly <= 120 words while keeping all key "
+                f"facts:\n\n{summary_text}"
+            ),
+            response_model=_ShortSummary,
+            model=llm_client.settings.gemini_fast_model,
+            paper_id=ingested.paper_id,
+        )
+        summary_text = re.sub(r"\s+", " ", shortened.summary).strip()
+
+    doc_problems = _dedupe_nonempty(
+        list(fig_audit.documented_problems)
+        + list(narrative.documented_problems)
+        + [f"{c.target}: {c.details}" for c in data_check.failed]
+    )
+    missing_info = _dedupe_nonempty(
+        list(fig_audit.missing_information)
+        + list(narrative.missing_information)
+        + [
+            f"Claim {a.claim_id}: {a.missing_evidence}"
+            for a in assessments
+            if a.verdict == "Cannot be assessed" and a.missing_evidence
+        ]
+    )
+
+    dossier = PaperDossier(
+        paper_id=ingested.paper_id,
+        summary=summary_text,
+        main_claims=claims_result.claims,
+        evidence_check=assessments,
+        data_and_code_check=data_check,
+        reporting_gaps=ReportingGaps(
+            documented_problems=doc_problems,
+            missing_information=missing_info,
+        ),
+        questions_for_authors=_dedupe_nonempty(narrative.questions_for_authors),
+        recommendation=EditorialRecommendation(
+            decision=narrative.decision,
+            confidence=narrative.confidence,
+            justification=narrative.justification.strip(),
+        ),
+    )
+
+    markdown = render_dossier_markdown(dossier)
+    validate_dossier(dossier, markdown, ingested)
+
+    paper_out_dir = output_root.resolve() / ingested.paper_id
+    paper_out_dir.mkdir(parents=True, exist_ok=True)
+    (paper_out_dir / "dossier.json").write_text(
+        json.dumps(dossier.model_dump(mode="json"), indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    md_path = paper_out_dir / "dossier.md"
+    md_path.write_text(markdown, encoding="utf-8")
+    return dossier, md_path
