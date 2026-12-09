@@ -22,6 +22,23 @@ uv pip install --python .venv\Scripts\python.exe -e . --no-deps
 docker build -t paper-auditor-sandbox:latest -f docker/Dockerfile.sandbox docker
 ```
 
+On Linux or macOS with a Linux Docker engine:
+
+```bash
+uv venv --python 3.12 .venv
+uv pip install --python .venv/bin/python -r requirements.txt
+uv pip install --python .venv/bin/python -e . --no-deps
+docker build -t paper-auditor-sandbox:latest -f docker/Dockerfile.sandbox docker
+.venv/bin/python -m paper_auditor.cli run "/path/to/paper-or-collection" --out outputs
+```
+
+If an editable installation fails in a managed environment, install the requirements and run the source directly. On PowerShell:
+
+```powershell
+$env:PYTHONPATH=(Resolve-Path src).Path
+.venv\Scripts\python.exe -m paper_auditor.cli run "C:\path\to\paper" --out outputs
+```
+
 ### Environment Variables
 
 Set your API key via environment variables (or copy `.env.example` to `.env`, which is ignored by Git):
@@ -65,6 +82,24 @@ Each CLI invocation reads the current inputs and recomputes its stages. The comp
 `--force` remains accepted. Use a dedicated output directory outside the paper folders to keep
 input evidence and generated artifacts apart, and use separate output directories for concurrent
 invocations.
+
+## Evidence and failure handling
+
+A decisive numerical result requires coverage of the reported quantities and explicit numerals
+in the claim, as well as a source location validated against the manifest. Tabular locations use
+a sheet, one-based data rows after the header, and columns. R data uses the object name and
+columns. The auditor distinguishes an independent recomputation from a consistency check on
+precomputed values. A visual disagreement with a successful recomputation remains unresolved
+until corroborated. Quotes are checked against the cited text, caption, or extracted table.
+
+When ingestion, the provider, or a later stage fails, the CLI saves a partial seven-section
+dossier and records the error. Other papers continue. A nonzero return code identifies an
+incomplete run, even if partial files exist. If collection synthesis cannot complete, a
+deterministic summary records the available dossier outcomes.
+
+The planning stage sends tabular schema metadata without cell samples or category previews. The
+repair prompt omits raw sandbox stdout and stderr. The PDF text, figures, README context, and
+structured audit results still pass through the model provider. Reported costs estimate API usage.
 
 ## Historical run details
 

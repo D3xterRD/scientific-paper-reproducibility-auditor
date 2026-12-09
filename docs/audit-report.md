@@ -44,3 +44,23 @@ En Mathys, el script sumó 70.346 a partir de seis grupos de una tabla resumida.
 La corrida **390e9c62dfba** generó y validó los cinco dossiers y el resumen. Tiempo total **290,95 s**. Costo estimado **USD 0,034943**. Se completaron las cinco verificaciones y sus controles sin insumos en Docker. El sistema emitió 4 Verified, 0 Contradicted y 52 Cannot be assessed.
 
 La afirmación compuesta de Mathys sobre 80.660 transcriptomas de 48 participantes quedó como Cannot be assessed. Las comprobaciones de Cohen sobre 805 casos y Parsons sobre 18 de 149 casos también quedaron sin evaluar. Se preservaron los archivos originales de las corridas.
+
+## Cambios derivados de la rúbrica
+
+La revisión actual comprueba las citas textuales contra el índice y exige localizadores de
+datos para los veredictos calculados. Los localizadores incluyen hoja, filas y columnas,
+o un objeto R y sus columnas. Se descartan copias de estadísticas agregadas detectadas y
+se comprueban las cifras que aparecen en el texto de la afirmación. Una discrepancia visual
+sin corroboración se documenta para revisión.
+
+El CLI guarda dossiers parciales incluso cuando falla una etapa. También genera un resumen
+determinista de contingencia si la síntesis no está disponible. Se corrigió el recuento de
+registros CSV con saltos de línea entre comillas y la detección de colecciones con un PDF
+de portada. El extractor distribuye las imágenes de OCR entre páginas distintas y registra
+qué páginas se adjuntaron. La planificación excluye muestras de celdas y categorías y la
+reparación excluye la salida bruta del sandbox.
+
+El caso sintético de instalación documentado en la auditoría admite la ejecución directa
+desde src en Windows. El README también incluye comandos para Linux y macOS. En documentos
+largos se conserva un presupuesto de contexto y se declara la cobertura. El costo registrado
+sigue siendo una estimación de API.
