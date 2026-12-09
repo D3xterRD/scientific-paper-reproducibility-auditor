@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import time
 from pathlib import Path
 
 from paper_auditor.claim_extractor import extract_claims
@@ -205,6 +206,7 @@ def _cmd_run(
 
     dossiers: list[PaperDossier] = []
     for pdir in paper_dirs:
+        paper_started = time.perf_counter()
         ingested = _load_or_ingest(pdir, output_dir, tracker, force=force)
         claims = _load_or_extract_claims(ingested, llm_client, output_dir, force=force)
         repro = _load_or_audit_repro(ingested, claims, llm_client, output_dir, force=force)
@@ -213,6 +215,9 @@ def _cmd_run(
             ingested, claims, repro, fig_audit, llm_client, output_dir
         )
         dossiers.append(dossier)
+        tracker.report.paper_duration_seconds[dossier.paper_id] = round(
+            time.perf_counter() - paper_started, 4
+        )
         v = sum(1 for a in dossier.evidence_check if a.verdict == "Verified")
         c = sum(1 for a in dossier.evidence_check if a.verdict == "Contradicted")
         u = sum(1 for a in dossier.evidence_check if a.verdict == "Cannot be assessed")

@@ -68,7 +68,7 @@ def _build_indexed_prompt(ingested: IngestedPaper) -> tuple[str, list[Path]]:
         if chunk.source_file == ingested.primary_pdf:
             return (1, chunk.page or 0, chunk.paragraph_index)
         low = chunk.source_file.lower()
-        if "correction" in low or "reporting" in low:
+        if "reporting" in low:
             return (2, chunk.page or 0, chunk.paragraph_index)
         return (3, chunk.page or 0, chunk.paragraph_index)
 

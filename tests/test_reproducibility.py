@@ -14,7 +14,13 @@ from paper_auditor.ingestor import ingest_paper_folder
 from paper_auditor.llm_client import GeminiClient
 from paper_auditor.reproducibility_agent import (
     _detect_cheat_except_handlers,
+    _ensure_coherent_rationale,
+    _extract_claim_exceptions,
+    _has_gross_reported_mismatch,
+    _reported_numeric_comparisons,
+    _unchanged_without_inputs,
     _valid_data_source_files,
+    _VerificationPlan,
     audit_reproducibility,
 )
 from paper_auditor.sandbox import SandboxRunner
@@ -81,9 +87,13 @@ def test_sandbox_docker_execution_isolated_network(tmp_path: Path) -> None:
         "print('__AUDIT_JSON_END__')\n"
     )
     res = runner.run_python_code(code, paper_dir=paper_dir)
-    assert res.exit_code == 0
-    assert res.parsed_results["1"]["mean"] == 3.0
-    if res.mode == "docker":
+    assert res.mode == "docker"
+    if res.exit_code == 125:
+        assert not res.parsed_results
+        assert "no code was executed" in res.stderr
+    else:
+        assert res.exit_code == 0
+        assert res.parsed_results["1"]["mean"] == 3.0
         assert res.parsed_results["1"]["net_blocked"] is True
 
 
@@ -317,7 +327,7 @@ def test_source_file_normalization_and_per_claim_exception_repair(tmp_path: Path
                 "from pathlib import Path\n"
                 "df = pd.read_csv(Path(os.environ['PAPER_DIR']) / 'data' / 'counts.csv')\n"
                 "total = int(df['n'].sum())\n"
-                "res = {'1': {'status': 'verified', 'recomputed': {'total': total}, "
+                "res = {'1': {'status': 'verified', 'recomputed': {'total': total}, 'reported': {'total': 30}, "
                 "'source_files': ['data/counts.csv [default]'], 'notes': 'sum=30'}}\n"
                 "print('__AUDIT_JSON_START__')\n"
                 "print(json.dumps(res))\n"
@@ -352,3 +362,79 @@ def test_ast_rejects_verified_inside_except_block() -> None:
     )
     assert _detect_cheat_except_handlers(cheat_code)
     assert not _detect_cheat_except_handlers(clean_code)
+
+
+def test_contradicted_verdict_rewrites_optimistic_notes() -> None:
+    """Runtime rationale guardrail overrides misleading pre-written 'verified' notes."""
+    rewritten = _ensure_coherent_rationale(
+        "contradicted",
+        "Successfully verified cohort count (80660) in sheet.",
+        {"total_nuclei": 79697, "reported": {"total_nuclei": 80660}},
+    )
+    assert "successfully verified" not in rewritten.lower()
+    assert "79697" in rewritten
+    assert "diverge" in rewritten.lower()
+
+    genuine = _ensure_coherent_rationale(
+        "contradicted",
+        "Recomputed count 99 differs from 100 reported.",
+        {"count": 99},
+    )
+    assert genuine == "Recomputed count 99 differs from 100 reported."
+
+
+def test_gross_reported_mismatch_and_silent_exception_detection() -> None:
+    """Gross numeric mismatches block bogus Verified verdicts; silent KeyErrors trigger repair."""
+    mismatch = _has_gross_reported_mismatch(
+        {
+            "total_cancers": 1005,
+            "pct_at_least_two": 0.0,
+            "reported": {"total_cancers": 805, "pct_at_least_two": 47.0},
+        }
+    )
+    assert mismatch is not None
+    assert "total_cancers" in mismatch
+
+    p_mismatch = _has_gross_reported_mismatch(
+        {
+            "z_computed": 5.31,
+            "p_computed": 1e-7,
+            "reported": {"z": 2.44, "p": 0.014},
+        }
+    )
+    assert p_mismatch is not None
+
+    assert (
+        _has_gross_reported_mismatch(
+            {"median_age": 55.4, "reported": {"median_age": 55}}
+        )
+        is None
+    )
+
+    plan = _VerificationPlan(verifiable_claim_ids=[8])
+    exceptions = _extract_claim_exceptions(
+        plan,
+        {"8": {"status": "cannot_be_assessed", "notes": "'subpopulation'"}},
+    )
+    assert "8" in exceptions
+
+def test_numeric_comparison_requires_complete_matching_metrics() -> None:
+    assert not _reported_numeric_comparisons({"max_samples": 22, "reported": {"n_samples": 22}})
+    assert not _reported_numeric_comparisons({"pct": 12, "reported": {"pct": 12, "n": 149}})
+    assert _reported_numeric_comparisons({"n": 1009, "reported": {"n": 1005}}) == [False]
+    assert _reported_numeric_comparisons({"pct": 90.196, "reported": {"pct": 90.0}}) == [True]
+
+
+def test_docker_unavailable_does_not_launch_host_python(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr("paper_auditor.sandbox._docker_image_ready", lambda _image: False)
+    runner = SandboxRunner(AuditorSettings(GEMINI_API_KEY="dummy", SANDBOX_USE_DOCKER=True))
+    result = runner.run_python_code("print('host execution')", paper_dir=tmp_path)
+    assert result.mode == "docker"
+    assert result.exit_code == 125
+    assert not result.stdout
+
+def test_empty_input_control_flags_constant_results() -> None:
+    copied = {"status": "verified", "recomputed": {"mean": 33.2}}
+    with_data = {"1": copied, "2": {"status": "verified", "recomputed": {"n": 1005}}}
+    without_data = {"1": copied, "2": {"status": "cannot_be_assessed"}}
+    assert _unchanged_without_inputs(with_data, without_data) == {"1"}

@@ -15,6 +15,8 @@ from paper_auditor.collection_synthesizer import synthesize_collection
 from paper_auditor.config import AuditorSettings
 from paper_auditor.dossier_writer import (
     DossierValidationError,
+    _compact_claim_missing_entries,
+    _dedupe_semantic,
     render_dossier_markdown,
     validate_dossier,
     write_dossier,
@@ -278,7 +280,7 @@ def test_write_dossier_compresses_long_summary_and_collection_detects_shared_has
             "documented_problems": [],
             "missing_information": ["Clinical outcomes file absent."],
             "questions_for_authors": ["Could you share clinical outcomes?"],
-            "decision": "Major revision",
+            "decision": "Accept",
             "confidence": "High",
             "justification": "Primary endpoints cannot be reproduced without clinical outcomes.",
         }
@@ -302,6 +304,7 @@ def test_write_dossier_compresses_long_summary_and_collection_detects_shared_has
 
     dossier1, md_path1 = write_dossier(ing1, claims1, repro1, fig1, client, out_dir)
     assert len(dossier1.summary.split()) <= 150
+    assert dossier1.recommendation.decision == "Major revision"
     assert md_path1.is_file()
 
     dossier2 = PaperDossier(
@@ -454,3 +457,44 @@ def test_cli_run_end_to_end_pipeline(monkeypatch: pytest.MonkeyPatch, tmp_path: 
     d2 = PaperDossier.model_validate_json((out_dir / "02_Beta" / "dossier.json").read_text("utf-8"))
     assert d1.evidence_check[0].verdict == "Verified"
     assert d2.evidence_check[0].verdict == "Contradicted"
+
+
+def test_reporting_gaps_semantic_dedupe_and_claim_grouping() -> None:
+    """Near-paraphrase problems collapse cleanly and shared claim gaps group into ranges."""
+    deduped = _dedupe_semantic(
+        [
+            "In Figure 1, Panel A, the curves are incorrect relative to the y axis, requiring an erratum correction.",
+            "Figure 1, Panel A, contains incorrect curve plotting relative to the y-axis.",
+            "Table 2 has a wrong footnote symbol.",
+        ]
+    )
+    assert len(deduped) == 2
+
+    grouped = _compact_claim_missing_entries(
+        [
+            EvidenceAssessment(
+                claim_id=2,
+                verdict="Cannot be assessed",
+                rationale="Missing raw matrix.",
+                missing_evidence="Raw cohort data missing.",
+            ),
+            EvidenceAssessment(
+                claim_id=3,
+                verdict="Cannot be assessed",
+                rationale="Missing raw matrix.",
+                missing_evidence="Raw cohort data missing",
+            ),
+            EvidenceAssessment(
+                claim_id=4,
+                verdict="Cannot be assessed",
+                rationale="Missing raw matrix.",
+                missing_evidence="Raw cohort data missing.",
+            ),
+            EvidenceAssessment(
+                claim_id=6,
+                verdict="Verified",
+                rationale="OK.",
+            ),
+        ]
+    )
+    assert grouped == ["Claims 2-4: Raw cohort data missing."]

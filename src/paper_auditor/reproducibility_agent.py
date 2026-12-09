@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import ast
 import json
+import math
 import re
+import tempfile
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -69,10 +72,24 @@ def _format_manifest_summary(ingested: IngestedPaper) -> str:
         if entry.parse_error:
             blocks.append(f"  parse_error: {entry.parse_error}")
         for sh in entry.sheets:
+            footer_info = ""
+            if sh.trailing_note_rows > 0:
+                footer_info = (
+                    f" data_row_count={sh.data_row_count} "
+                    f"trailing_note_rows={sh.trailing_note_rows} "
+                    f"trailing_notes_preview={json.dumps(sh.trailing_notes_preview, ensure_ascii=False)}"
+                )
+            elif sh.data_row_count and sh.data_row_count != sh.n_rows:
+                footer_info = f" data_row_count={sh.data_row_count}"
+            hdr_note = (
+                f" (USE skiprows={sh.header_row_1based - 1})"
+                if sh.header_row_1based > 1
+                else ""
+            )
             blocks.append(
                 f"  sheet={sh.sheet_name!r} n_rows={sh.n_rows} n_cols={sh.n_cols} "
-                f"header_row_1based={sh.header_row_1based} row_range={sh.row_range} "
-                f"columns={sh.columns}"
+                f"header_row_1based={sh.header_row_1based}{hdr_note} row_range={sh.row_range}"
+                f"{footer_info} columns={sh.columns}"
             )
             if sh.categorical_values:
                 blocks.append(
@@ -137,22 +154,38 @@ def _build_plan_prompt(ingested: IngestedPaper, claims_result: ClaimExtractionRe
         "underlying participant/sample-level observations or raw counts needed to recompute that "
         "statistic, you MUST put that claim in unassessable_claims (Cannot be assessed) and state "
         "exactly what raw data or code is missing.\n"
-        "   - Only include a claim in verifiable_claim_ids if your script will ACTUALLY read "
-        "a file in data/ or supplements/ and compute something non-trivial (e.g. summing counts, "
-        "checking percentages/ratios from numerators & denominators, running statistical tests "
-        "from underlying rows/counts, or auditing raw sample-level Excel/RDA/CSV tables).\n"
+        "   - NEVER mark a statistical test claim (Z, P, OR, HR, AUC, C-statistic) 'verified' by "
+        "only checking row counts ('rows_checked') or echoing summary rows from a tiny table; only "
+        "mark it 'verified' if you independently recompute the statistic and it matches within tolerance.\n"
+        "   - Always list every claim ID checked in your script inside verifiable_claim_ids, and "
+        "only include a claim if your script will ACTUALLY read a file in data/ or supplements/ and "
+        "compute something non-trivial (e.g. summing counts, checking percentages/ratios from "
+        "numerators & denominators, running statistical tests from underlying rows/counts, or "
+        "auditing raw sample-level Excel/RDA/CSV tables).\n"
         "3. Write ONE self-contained Python 3.11 script in verification_script that:\n"
         "   - Reads root = Path(os.environ['PAPER_DIR'])\n"
         "   - Uses only stdlib + numpy, pandas, scipy, statsmodels, openpyxl, xlrd, rdata\n"
-        "   - Note on Excel headers & trailing footnotes: use skiprows = header_row_1based - 1 "
-        "(from the manifest), and drop trailing footnote/blank rows using "
-        "dropna(subset=[measured_col]) or categorical_values filtering (e.g. excluding 'Normal' "
-        "controls or non-mutation rows such as Type != 'Mut' when checking point mutations). "
+        "   - ALWAYS pass skiprows = header_row_1based - 1 when header_row_1based > 1 (never omit "
+        "skiprows on sheets where the header is on row 2 or 3!). Many supplementary tables have "
+        "blank separator rows and text footnotes in column 0 at the bottom (shown by "
+        "trailing_note_rows / data_row_count). "
+        "Before ANY row counting or filtering (len(df), df[col] != X), ALWAYS drop blank and "
+        "trailing footnote rows (e.g. slice df = df.iloc[:data_row_count] when trailing_note_rows "
+        "> 0, and/or filter df = df.dropna(how='all') and df = df.dropna(subset=[measured_col]) "
+        "or df[df.notna().sum(axis=1) >= 2] for wide tables), and apply categorical_values "
+        "filtering (e.g. excluding 'Normal' controls or non-mutation rows such as Type != 'Mut'). "
         "For .rda files, rdata.read_rda(path) ALREADY returns pandas DataFrames — NEVER call "
         "rdata.conversion.convert() on them.\n"
-        "   - NEVER use 'assert' statements! Always compare with explicit if/else and rounding "
-        "(e.g. round(val) or tolerance) so mismatches record status='contradicted' with actual "
-        "recomputed values rather than jumping to except.\n"
+        "   - NEVER use 'assert' statements! NEVER hardcode 'status': 'verified' unconditionally! "
+        "Always compare with explicit if/else and round() / tolerance (NEVER use int() to compare "
+        "rounded integers like ages or percentages, because int(87.62) truncates to 87 instead "
+        "of rounding to 88) so mismatches record status='contradicted' with actual recomputed values.\n"
+        "   - When a claim cites multiple quantities (e.g. both total subjects AND event count), "
+        "verify ALL checked quantities: ONLY set status='verified' if every checked quantity "
+        "matches within tolerance; if one subset differs (e.g. 2434 genotyped in a figure vs 2377 "
+        "in the final cohort), do not silently mark 'verified' for the mismatched number.\n"
+        "   - Construct 'notes' dynamically inside the if/else outcome branch (NEVER hardcode an "
+        "optimistic string like 'Successfully verified...' before comparing numbers).\n"
         "   - Evaluates each verifiable claim_id in an isolated try/except block. Inside except "
         "Exception as exc, ALWAYS set {'status': 'cannot_be_assessed', 'exception': "
         "f'{type(exc).__name__}: {exc}', 'notes': str(exc)} — NEVER put 'verified' or "
@@ -165,6 +198,11 @@ def _build_plan_prompt(ingested: IngestedPaper, claims_result: ClaimExtractionRe
         "   - Every verified/contradicted entry MUST cite >=1 exact file path from the manifest "
         "(e.g. 'data/file.xlsx', without appending sheet brackets to the path string) and include "
         "numeric/boolean computed values in 'recomputed'.\n"
+        "   - Use identical keys in reported and recomputed for every compared numeric metric. "
+        "A claim about multiple metrics requires comparison of all of them, with the same cohort "
+        "and units. Do not compute with constants copied from text, read precomputed summary "
+        "metrics as independent reproduction, or cite a file the check did not actually read. "
+        "If only a published summary is available, leave the claim unassessed by this module.\n"
         "   - If required variables are absent inside the inspected file, sets status to "
         "'cannot_be_assessed'.\n"
         "   - Prints strictly:\n"
@@ -295,6 +333,192 @@ def _has_numeric_computation(recomputed: dict[str, Any]) -> bool:
     return False
 
 
+def _find_gross_mismatches(parsed_results: dict[str, Any]) -> dict[str, str]:
+    """Identify claims marked 'verified' despite gross divergence vs reported values."""
+    mismatches: dict[str, str] = {}
+    for cid, val in parsed_results.items():
+        if not isinstance(val, dict) or str(val.get("status", "")).lower() != "verified":
+            continue
+        raw_rec = val.get("recomputed")
+        merged: dict[str, Any] = dict(raw_rec) if isinstance(raw_rec, dict) else {}
+        if "reported" in val:
+            merged["reported"] = val["reported"]
+        mm = _has_gross_reported_mismatch(merged)
+        if mm is not None:
+            mismatches[str(cid)] = mm
+    return mismatches
+
+
+def _normalize_metric_key(key: str) -> str:
+    low = key.strip().lower()
+    for prefix in ("recomputed_", "computed_", "calc_"):
+        low = low.removeprefix(prefix)
+    for suffix in ("_recomputed", "_computed", "_calc"):
+        low = low.removesuffix(suffix)
+    return low
+
+
+def _has_gross_reported_mismatch(recomputed_dict: dict[str, Any]) -> str | None:
+    """Reject bogus 'verified' statuses when shared recomputed vs reported numerics diverge sharply."""
+    reported = recomputed_dict.get("reported")
+    if not isinstance(reported, dict):
+        return None
+    rec_by_norm: dict[str, tuple[str, float]] = {}
+    for k, v in recomputed_dict.items():
+        if k == "reported" or isinstance(v, bool) or not isinstance(v, (int, float)):
+            continue
+        rec_by_norm[_normalize_metric_key(k)] = (k, float(v))
+
+    for key, rep_val in reported.items():
+        if isinstance(rep_val, bool) or not isinstance(rep_val, (int, float)):
+            continue
+        norm_rep = _normalize_metric_key(key)
+        match = (
+            (key, float(recomputed_dict[key]))
+            if key in recomputed_dict
+            and not isinstance(recomputed_dict[key], bool)
+            and isinstance(recomputed_dict[key], (int, float))
+            else rec_by_norm.get(norm_rep)
+        )
+        if match is None:
+            continue
+        rec_key, rec = match
+        rep = float(rep_val)
+        diff = abs(rec - rep)
+        if 0.0 < abs(rep) < 1.0:
+            if diff > max(0.05, 0.25 * abs(rep)):
+                return f"{rec_key}={rec} vs {key}={rep}"
+        elif round(rec) != round(rep) and diff > max(1.0, 0.10 * abs(rep)):
+            return f"{rec_key}={rec} vs {key}={rep}"
+    return None
+
+
+def _reported_numeric_comparisons(values: dict[str, Any]) -> list[bool]:
+    reported = values.get("reported")
+    if not isinstance(reported, dict):
+        return []
+    expected = {
+        _normalize_metric_key(key): value
+        for key, value in reported.items()
+        if type(value) in (int, float) and math.isfinite(value)
+    }
+    actual = {
+        _normalize_metric_key(key): value
+        for key, value in values.items()
+        if type(value) in (int, float) and math.isfinite(value)
+    }
+    if not expected or not expected.keys() <= actual.keys():
+        return []
+
+    matches = []
+    for key, value in expected.items():
+        target = Decimal(str(value))
+        measured = Decimal(str(actual[key]))
+        # Whole numbers are exact when the calculation also returns an integer.
+        precision = min(0, int(target.normalize().as_tuple().exponent))
+        tolerance = Decimal(0) if type(actual[key]) is int else Decimal("0.5").scaleb(precision)
+        matches.append(abs(measured - target) <= tolerance)
+    return matches
+
+
+def _unchanged_without_inputs(
+    results: dict[str, Any], control_results: dict[str, Any]
+) -> set[str]:
+    """Identify decisive script outputs that are unchanged without any paper files."""
+    unchanged = set()
+    for claim_id, result in results.items():
+        control = control_results.get(claim_id)
+        if not isinstance(result, dict) or not isinstance(control, dict):
+            continue
+        if (
+            result.get("status") in {"verified", "contradicted"}
+            and control.get("status") == result["status"]
+            and result.get("recomputed")
+            and control.get("recomputed") == result["recomputed"]
+        ):
+            unchanged.add(claim_id)
+    return unchanged
+
+
+def _looks_like_runtime_exception_note(note: str) -> bool:
+    clean = note.strip()
+    if not clean or len(clean) > 100:
+        return False
+    if clean.startswith("'") and clean.endswith("'") and " " not in clean:
+        return True
+    return bool(
+        re.search(
+            r"(?:Error:|KeyError|ValueError|TypeError|FileNotFoundError|IndexError|AttributeError)",
+            clean,
+        )
+    )
+
+
+def _extract_claim_exceptions(
+    plan: _VerificationPlan,
+    parsed_results: dict[str, Any],
+) -> dict[str, str]:
+    """Identify per-claim runtime exceptions even when except omits the 'exception' key."""
+    verifiable_ids = {str(cid) for cid in plan.verifiable_claim_ids}
+    exceptions: dict[str, str] = {}
+    for cid, val in parsed_results.items():
+        if not isinstance(val, dict):
+            continue
+        exc_text = str(val.get("exception", "")).strip()
+        if exc_text:
+            exceptions[str(cid)] = exc_text
+            continue
+        status = str(val.get("status", "")).lower()
+        notes = str(val.get("notes", "")).strip()
+        if (
+            (not verifiable_ids or str(cid) in verifiable_ids)
+            and status == "cannot_be_assessed"
+            and not val.get("recomputed")
+            and _looks_like_runtime_exception_note(notes)
+        ):
+            exceptions[str(cid)] = f"Runtime error in notes: {notes}"
+    return exceptions
+
+
+def _ensure_coherent_rationale(
+    status: str,
+    notes: str,
+    recomputed_dict: dict[str, Any],
+) -> str:
+    """Prevent pre-written optimistic 'notes' from contradicting the runtime verdict."""
+    low = notes.lower()
+    compact_vals = json.dumps(recomputed_dict, ensure_ascii=False)[:220]
+    neg_or_diff_cues = (
+        "not ",
+        "mismatch",
+        "diverge",
+        "differ",
+        "fail",
+        "contradict",
+        "discrepanc",
+        "vs",
+        "!=",
+        "instead",
+        "however",
+    )
+    pos_cues = ("successfully verified", "matches reported", "confirmed matching")
+
+    if status == "contradicted":
+        if (
+            any(cue in low for cue in pos_cues)
+            or ("verified" in low and not any(neg in low for neg in neg_or_diff_cues))
+        ):
+            return f"Recomputed values {compact_vals} diverge from reported claim values."
+        return notes or "Recomputed value diverges from reported claim."
+
+    if status == "verified":
+        if any(neg in low for neg in ("contradict", "mismatch", "diverge")):
+            return f"Recomputed values {compact_vals} match reported claim within tolerance."
+        return notes or "Recomputed value matches reported metric within tolerance."
+
+    return notes
+
+
 def _valid_data_source_files(
     source_files: list[str],
     manifest_map: dict[str, DataFileEntry],
@@ -319,7 +543,7 @@ def _synthesize_assessments(
 ) -> tuple[list[EvidenceAssessment], DataAndCodeCheck]:
     """Convert sandbox outputs and plan gaps into deterministic verdicts and 3-state checks."""
     latest_run = sandbox_runs[-1] if sandbox_runs else None
-    parsed = latest_run.parsed_results if latest_run else {}
+    parsed = latest_run.parsed_results if latest_run and latest_run.exit_code == 0 else {}
     unassessable_map = {item.claim_id: item for item in plan.unassessable_claims}
 
     assessments: list[EvidenceAssessment] = []
@@ -343,18 +567,33 @@ def _synthesize_assessments(
             ]
             valid_data_files = _valid_data_source_files(used_files, manifest_map)
             has_numeric = _has_numeric_computation(recomputed_dict)
+            comparisons = _reported_numeric_comparisons(recomputed_dict)
             citations = _resolve_source_file_citations(
                 ingested.paper_id, valid_data_files, manifest_map, claim
             )
 
             # Guardrail: Verified/Contradicted verdicts MUST cite an actual data/supplement file,
-            # carry numeric recomputed values, and have non-empty citations.
-            if raw_status == "verified" and citations and valid_data_files and has_numeric:
+            # carry numeric recomputed values, have non-empty citations, and not diverge grossly.
+            gross_mismatch = (
+                _has_gross_reported_mismatch(recomputed_dict)
+                if raw_status == "verified"
+                else None
+            )
+            if (
+                raw_status == "verified"
+                and citations
+                and valid_data_files
+                and has_numeric
+                and comparisons
+                and all(comparisons)
+                and gross_mismatch is None
+            ):
+                coherent = _ensure_coherent_rationale("verified", notes, recomputed_dict)
                 assessments.append(
                     EvidenceAssessment(
                         claim_id=claim.claim_id,
                         verdict="Verified",
-                        rationale=notes or "Recomputed value matches reported metric within tolerance.",
+                        rationale=coherent,
                         citations=citations,
                         recomputed_values=recomputed_dict,
                     )
@@ -363,17 +602,25 @@ def _synthesize_assessments(
                     CheckEntry(
                         target=f"Claim {claim.claim_id}",
                         status="verified",
-                        details=notes or "Verified via sandbox recomputation.",
+                        details=coherent,
                         stdout_excerpt=json.dumps(recomputed_dict, ensure_ascii=False)[:400],
                         citations=citations,
                     )
                 )
-            elif raw_status == "contradicted" and citations and valid_data_files and has_numeric:
+            elif (
+                raw_status == "contradicted"
+                and citations
+                and valid_data_files
+                and has_numeric
+                and comparisons
+                and not all(comparisons)
+            ):
+                coherent = _ensure_coherent_rationale("contradicted", notes, recomputed_dict)
                 assessments.append(
                     EvidenceAssessment(
                         claim_id=claim.claim_id,
                         verdict="Contradicted",
-                        rationale=notes or "Recomputed value diverges from reported claim.",
+                        rationale=coherent,
                         citations=citations,
                         recomputed_values=recomputed_dict,
                     )
@@ -382,20 +629,31 @@ def _synthesize_assessments(
                     CheckEntry(
                         target=f"Claim {claim.claim_id}",
                         status="failed",
-                        details=notes or "Numerical discrepancy detected in sandbox.",
+                        details=coherent,
                         stdout_excerpt=json.dumps(recomputed_dict, ensure_ascii=False)[:400],
                         citations=citations,
                     )
                 )
             else:
                 script_exc = str(raw_res.get("exception", "")).strip()
+                if not script_exc and _looks_like_runtime_exception_note(notes):
+                    script_exc = f"Key/Runtime error: {notes}"
                 is_guardrail_reject = raw_status in {"verified", "contradicted"} and (
-                    not valid_data_files or not has_numeric
+                    not valid_data_files
+                    or not has_numeric
+                    or not comparisons
+                    or (raw_status == "verified") != all(comparisons)
+                    or gross_mismatch is not None
                 )
-                if is_guardrail_reject:
+                if gross_mismatch is not None:
+                    reason = (
+                        "Rejected inconsistent 'verified' verdict where recomputed and reported "
+                        f"values diverge sharply ({gross_mismatch})."
+                    )
+                elif is_guardrail_reject:
                     reason = (
                         "Rejected ungrounded or non-computational verification check "
-                        "(no data/supplement file computation present)."
+                        "(missing data source, incomplete numeric comparison, or verdict disagrees with values)."
                     )
                 elif script_exc:
                     reason = f"Verification script exception: {script_exc}"
@@ -467,7 +725,7 @@ def _synthesize_assessments(
                     missing_evidence=err_msg,
                 )
             )
-            if latest_run and latest_run.exit_code != 0:
+            if latest_run and latest_run.exit_code not in (0, 125):
                 failed_checks.append(
                     CheckEntry(
                         target=f"Claim {claim.claim_id}",
@@ -488,11 +746,15 @@ def _synthesize_assessments(
                 )
 
     if latest_run and latest_run.exit_code != 0:
-        failed_checks.append(
+        checks = not_executed_checks if latest_run.exit_code == 125 else failed_checks
+        checks.append(
             CheckEntry(
                 target="generated_verification_script.py",
-                status="failed",
-                details=f"Verification script failed in {latest_run.mode} sandbox (exit={latest_run.exit_code}).",
+                status="not_executed" if latest_run.exit_code == 125 else "failed",
+                details=(
+                    latest_run.stderr if latest_run.exit_code == 125 else
+                    f"Verification script failed in {latest_run.mode} sandbox (exit={latest_run.exit_code})."
+                ),
                 stdout_excerpt=latest_run.stdout[:300],
                 stderr_excerpt=latest_run.stderr[:500],
             )
@@ -543,36 +805,39 @@ def audit_reproducibility(
 
     script = plan.verification_script.strip()
     sandbox_runs: list[SandboxExecutionResult] = []
-    if script and plan.verifiable_claim_ids:
+    if script:
         has_cheat_except = _detect_cheat_except_handlers(script)
         run1 = runner.run_python_code(script, paper_dir=paper_dir)
         sandbox_runs.append(run1)
 
-        claim_exceptions = {
-            cid: val.get("exception")
-            for cid, val in run1.parsed_results.items()
-            if isinstance(val, dict) and val.get("exception")
-        }
+        claim_exceptions = _extract_claim_exceptions(plan, run1.parsed_results)
+        gross_mismatches = _find_gross_mismatches(run1.parsed_results)
         needs_repair = (
             run1.exit_code != 0
             or not run1.parsed_results
             or bool(claim_exceptions)
+            or bool(gross_mismatches)
             or has_cheat_except
-        ) and not run1.timed_out
+        ) and not run1.timed_out and run1.exit_code != 125
         if needs_repair:
             repair_prompt = (
                 "Your verification script failed or violated sandbox rules.\n"
                 f"EXIT_CODE: {run1.exit_code}\n"
                 f"PER_CLAIM_EXCEPTIONS: {json.dumps(claim_exceptions, ensure_ascii=False)}\n"
+                f"GROSS_VERIFIED_MISMATCHES: {json.dumps(gross_mismatches, ensure_ascii=False)}\n"
                 f"CHEAT_EXCEPT_HANDLER_DETECTED: {has_cheat_except}\n"
                 f"STDERR:\n{run1.stderr[:2000]}\n"
                 f"STDOUT:\n{run1.stdout[:1000]}\n\n"
                 f"ORIGINAL SCRIPT:\n```python\n{script}\n```\n\n"
-                f"{_format_manifest_summary(ingested)[:6000]}\n\n"
-                "Fix the Python script cleanly: NEVER use assert, NEVER emit 'verified' or "
-                "'contradicted' inside an except block, do NOT call rdata.conversion.convert(), "
-                "use round() / tolerance where appropriate, filter trailing NaN footnote rows via "
-                "measured columns, and print __AUDIT_JSON_START__ / __AUDIT_JSON_END__."
+                f"{_format_manifest_summary(ingested)[:16000]}\n\n"
+                "Fix the Python script cleanly: ALWAYS pass skiprows = header_row_1based - 1 when "
+                "header_row_1based > 1, NEVER use assert, NEVER hardcode 'status': 'verified' "
+                "without explicit if/else numeric comparison (use round() instead of int()), "
+                "NEVER emit 'verified' or 'contradicted' inside an except block (always include "
+                "'exception': f'{type(exc).__name__}: {exc}'), do NOT call rdata.conversion.convert(), "
+                "strip trailing blank/footnote rows (slice to data_row_count or require >=2 non-null "
+                "columns), build notes inside the if/else result branch, and print "
+                "__AUDIT_JSON_START__ / __AUDIT_JSON_END__."
             )
             repaired = llm_client.generate_structured(
                 stage="reproducibility_repair",
@@ -595,11 +860,42 @@ def audit_reproducibility(
         elif has_cheat_except:
             run1.parsed_results = {}
 
+    control_run = None
+    synthesis_runs = sandbox_runs
+    if (
+        script
+        and sandbox_runs
+        and sandbox_runs[-1].mode == "docker"
+        and sandbox_runs[-1].exit_code == 0
+        and sandbox_runs[-1].parsed_results
+    ):
+        with tempfile.TemporaryDirectory(prefix="paper_auditor_empty_") as empty_dir:
+            control_run = runner.run_python_code(script, paper_dir=Path(empty_dir))
+        if control_run.exit_code == 0:
+            final_run = sandbox_runs[-1]
+            unchanged = _unchanged_without_inputs(
+                final_run.parsed_results, control_run.parsed_results
+            )
+            if unchanged:
+                filtered_results = {
+                    cid: (
+                        {
+                            "status": "cannot_be_assessed",
+                            "exception": "Verification result was unchanged with no paper files.",
+                        }
+                        if cid in unchanged else result
+                    )
+                    for cid, result in final_run.parsed_results.items()
+                }
+                synthesis_runs = [
+                    *sandbox_runs[:-1], final_run.model_copy(update={"parsed_results": filtered_results})
+                ]
+
     assessments, data_check = _synthesize_assessments(
         ingested=ingested,
         claims=claims_result.claims,
         plan=plan,
-        sandbox_runs=sandbox_runs,
+        sandbox_runs=synthesis_runs,
         manifest_map=manifest_map,
     )
 
@@ -610,27 +906,13 @@ def audit_reproducibility(
             data_check.failed.append(chk)
     data_check.not_executed.extend(author_not_exec)
 
-    # Record supplementary PDFs cleanly as non-code documents when not already listed.
-    existing_targets = {
-        c.target for c in (data_check.verified + data_check.failed + data_check.not_executed)
-    }
-    for entry in ingested.data_manifest:
-        if entry.file_type == "pdf" and entry.rel_path not in existing_targets:
-            data_check.not_executed.append(
-                CheckEntry(
-                    target=entry.rel_path,
-                    status="not_executed",
-                    details="Supplementary PDF document (audited via text/table extraction, not executable code).",
-                    citations=[Citation(paper_id=ingested.paper_id, source_file=entry.rel_path)],
-                )
-            )
-
     audit = ReproducibilityAuditResult(
         paper_id=ingested.paper_id,
         assessments=assessments,
         data_and_code_check=data_check,
         verification_script=script,
         sandbox_runs=sandbox_runs,
+        empty_input_control=control_run,
     )
 
     paper_out_dir = output_root.resolve() / ingested.paper_id

@@ -202,9 +202,13 @@ class SandboxRunner:
             script_path = work_dir / "verify.py"
             script_path.write_text(code, encoding="utf-8")
 
-            if self.settings.sandbox_use_docker and _docker_image_ready(
-                self.settings.sandbox_docker_image
-            ):
+            if self.settings.sandbox_use_docker:
+                if not _docker_image_ready(self.settings.sandbox_docker_image):
+                    return SandboxExecutionResult(
+                        mode="docker",
+                        exit_code=125,
+                        stderr="Docker or the sandbox image is unavailable; no code was executed.",
+                    )
                 return self._run_docker(
                     script_path=script_path,
                     paper_dir=paper_dir,
@@ -239,9 +243,13 @@ class SandboxRunner:
 
         with tempfile.TemporaryDirectory(prefix="paper_auditor_script_") as tmp:
             work_dir = Path(tmp)
-            if self.settings.sandbox_use_docker and _docker_image_ready(
-                self.settings.sandbox_docker_image
-            ):
+            if self.settings.sandbox_use_docker:
+                if not _docker_image_ready(self.settings.sandbox_docker_image):
+                    return SandboxExecutionResult(
+                        mode="docker",
+                        exit_code=125,
+                        stderr="Docker or the sandbox image is unavailable; no code was executed.",
+                    )
                 posix_rel = Path(rel_script_path).as_posix().lstrip("/")
                 return self._run_docker(
                     script_path=target,

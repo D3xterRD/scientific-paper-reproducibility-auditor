@@ -69,6 +69,9 @@ class SheetSummary(BaseModel):
 
     sheet_name: str
     n_rows: int
+    data_row_count: int = 0
+    trailing_note_rows: int = 0
+    trailing_notes_preview: list[str] = Field(default_factory=list)
     n_cols: int
     header_row_1based: int = 1
     columns: list[str] = Field(default_factory=list)
@@ -283,6 +286,7 @@ class ReproducibilityAuditResult(BaseModel):
     data_and_code_check: DataAndCodeCheck = Field(default_factory=DataAndCodeCheck)
     verification_script: str = ""
     sandbox_runs: list[SandboxExecutionResult] = Field(default_factory=list)
+    empty_input_control: SandboxExecutionResult | None = None
 
 
 class ConsistencyFinding(BaseModel):
@@ -338,4 +342,5 @@ class RunReport(BaseModel):
     finished_at_iso: str | None = None
     total_duration_seconds: float = 0.0
     total_estimated_cost_usd: float = 0.0
+    paper_duration_seconds: dict[str, float] = Field(default_factory=dict)
     records: list[ModelRunRecord] = Field(default_factory=list)

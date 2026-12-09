@@ -135,18 +135,110 @@ def _merge_assessments_and_checks(
     return ordered, data_check
 
 
-def _dedupe_nonempty(items: list[str]) -> list[str]:
-    seen: set[str] = set()
+_GAP_STOPWORDS = {
+    "the",
+    "and",
+    "for",
+    "was",
+    "were",
+    "with",
+    "from",
+    "that",
+    "this",
+    "into",
+    "relative",
+    "requires",
+    "require",
+    "missing",
+    "not",
+    "are",
+    "in",
+    "of",
+    "to",
+    "is",
+    "or",
+    "an",
+    "as",
+    "by",
+    "on",
+}
+
+
+def _content_tokens(text: str) -> set[str]:
+    raw_tokens = re.findall(r"[a-z0-9]{3,}", text.lower())
+    out: set[str] = set()
+    for tok in raw_tokens:
+        if tok in _GAP_STOPWORDS:
+            continue
+        stem = tok[:-1] if len(tok) > 4 and tok.endswith("s") else tok
+        out.add(stem)
+    return out
+
+
+def _dedupe_semantic(items: list[str]) -> list[str]:
+    """Deduplicate exact strings and near-paraphrases while keeping first wording."""
+    seen_exact: set[str] = set()
+    seen_token_sets: list[set[str]] = []
     out: list[str] = []
     for item in items:
         clean = re.sub(r"\s+", " ", item).strip()
         if not clean:
             continue
-        norm = clean.lower()
-        if norm not in seen:
-            seen.add(norm)
-            out.append(clean)
+        norm = clean.lower().rstrip(".")
+        if norm in seen_exact:
+            continue
+        tokens = _content_tokens(clean)
+        is_near_dup = False
+        if len(tokens) >= 4:
+            for prev_tokens in seen_token_sets:
+                if len(prev_tokens) < 4:
+                    continue
+                inter = len(tokens & prev_tokens)
+                union = len(tokens | prev_tokens)
+                containment = inter / min(len(tokens), len(prev_tokens))
+                jaccard = inter / max(1, union)
+                if containment >= 0.68 and jaccard >= 0.38:
+                    is_near_dup = True
+                    break
+        if is_near_dup:
+            continue
+        seen_exact.add(norm)
+        seen_token_sets.append(tokens)
+        out.append(clean)
     return out
+
+
+def _format_claim_id_group(claim_ids: list[int]) -> str:
+    ordered = sorted(set(claim_ids))
+    if len(ordered) == 1:
+        return f"Claim {ordered[0]}"
+    ranges: list[str] = []
+    start = prev = ordered[0]
+    for cid in ordered[1:]:
+        if cid == prev + 1:
+            prev = cid
+        else:
+            ranges.append(f"{start}-{prev}" if start != prev else str(start))
+            start = prev = cid
+    ranges.append(f"{start}-{prev}" if start != prev else str(start))
+    return "Claims " + ", ".join(ranges)
+
+
+def _compact_claim_missing_entries(assessments: list[EvidenceAssessment]) -> list[str]:
+    """Group identical missing-evidence reasons shared across multiple unassessable claims."""
+    grouped: dict[str, tuple[str, list[int]]] = {}
+    for assess in assessments:
+        if assess.verdict != "Cannot be assessed" or not assess.missing_evidence:
+            continue
+        clean = re.sub(r"\s+", " ", assess.missing_evidence).strip()
+        if not clean:
+            continue
+        key = clean.lower().rstrip(".")
+        if key not in grouped:
+            grouped[key] = (clean, [assess.claim_id])
+        else:
+            grouped[key][1].append(assess.claim_id)
+    return [f"{_format_claim_id_group(cids)}: {msg}" for msg, cids in grouped.values()]
 
 
 def _format_citation(cite: Citation) -> str:
@@ -382,9 +474,11 @@ def _build_synthesis_prompt(
         f"INGEST WARNINGS: {ingested.ingest_warnings}\n\n"
         "INSTRUCTIONS:\n"
         "1. Write 'summary' stating what the paper claims in STRICTLY <= 125 WORDS (never exceed 150 words).\n"
-        "2. Populate 'documented_problems' strictly with concrete errata, published corrections, "
-        "contradictions, or execution failures documented in the artifacts — NEVER put missing "
-        "data/absent files here (and do not repeat items already in DOCUMENTED PROBLEMS SO FAR).\n"
+        "2. Populate 'documented_problems' strictly with NEW concrete errata, published "
+        "or methodological defects NOT already covered in DOCUMENTED PROBLEMS SO FAR "
+        "or DATA/CODE FAILED CHECKS (entries from DATA/CODE FAILED CHECKS are appended "
+        "automatically, so DO NOT paraphrase or restate them; NEVER list missing data or normal "
+        "study-design differences between screens/cohorts).\n"
         "3. Populate 'missing_information' strictly with absent raw data, missing code, "
         "or unreported parameters NOT already listed in MISSING INFORMATION SO FAR.\n"
         "4. Write 3 to 7 concrete technical 'questions_for_authors' grounded in the gaps/discrepancies.\n"
@@ -434,20 +528,35 @@ def write_dossier(
         )
         summary_text = re.sub(r"\s+", " ", shortened.summary).strip()
 
-    doc_problems = _dedupe_nonempty(
+    doc_problems = _dedupe_semantic(
         list(fig_audit.documented_problems)
         + list(narrative.documented_problems)
         + [f"{c.target}: {c.details}" for c in data_check.failed]
     )
-    missing_info = _dedupe_nonempty(
+    missing_info = _dedupe_semantic(
         list(fig_audit.missing_information)
         + list(narrative.missing_information)
-        + [
-            f"Claim {a.claim_id}: {a.missing_evidence}"
-            for a in assessments
-            if a.verdict == "Cannot be assessed" and a.missing_evidence
-        ]
+        + _compact_claim_missing_entries(assessments)
     )
+
+    recommendation = EditorialRecommendation(
+        decision=narrative.decision,
+        confidence=narrative.confidence,
+        justification=narrative.justification.strip(),
+    )
+    if recommendation.decision == "Accept" and (
+        not assessments
+        or any(item.verdict != "Verified" for item in assessments)
+        or data_check.failed
+        or data_check.not_executed
+        or doc_problems
+        or missing_info
+    ):
+        recommendation.decision = "Major revision"
+        recommendation.justification = (
+            "The audit found unresolved claims, checks, or reporting gaps. "
+            "Address the issues documented in this dossier before acceptance."
+        )
 
     dossier = PaperDossier(
         paper_id=ingested.paper_id,
@@ -459,12 +568,8 @@ def write_dossier(
             documented_problems=doc_problems,
             missing_information=missing_info,
         ),
-        questions_for_authors=_dedupe_nonempty(narrative.questions_for_authors),
-        recommendation=EditorialRecommendation(
-            decision=narrative.decision,
-            confidence=narrative.confidence,
-            justification=narrative.justification.strip(),
-        ),
+        questions_for_authors=_dedupe_semantic(narrative.questions_for_authors),
+        recommendation=recommendation,
     )
 
     markdown = render_dossier_markdown(dossier)
