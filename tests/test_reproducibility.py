@@ -171,7 +171,9 @@ def test_reproducibility_agent_repair_and_three_states(tmp_path: Path) -> None:
                 "recomputed = {'pct': pct, 'cases': int(df.loc[0, 'cases']), 'total': int(df.loc[0, 'total'])}\n"
                 "res = {'1': {'status': status, 'recomputed': recomputed, "
                 "'reported': {'pct': 6.8, 'cases': 41, 'total': 605}, "
-                "'source_files': ['data/rates.csv'], 'notes': f'41/605 = {pct}%'}}\n"
+                "'source_files': ['data/rates.csv'], 'evidence_basis': 'recomputed', "
+                "'source_locations': [{'source_file': 'data/rates.csv', 'sheet': 'default', "
+                "'data_rows': [1, 1], 'columns': ['cases', 'total']}], 'notes': f'41/605 = {pct}%'}}\n"
                 "print('__AUDIT_JSON_START__')\n"
                 "print(json.dumps(res))\n"
                 "print('__AUDIT_JSON_END__')\n"
@@ -330,7 +332,9 @@ def test_source_file_normalization_and_per_claim_exception_repair(tmp_path: Path
                 "df = pd.read_csv(Path(os.environ['PAPER_DIR']) / 'data' / 'counts.csv')\n"
                 "total = int(df['n'].sum())\n"
                 "res = {'1': {'status': 'verified', 'recomputed': {'total': total}, 'reported': {'total': 30}, "
-                "'source_files': ['data/counts.csv [default]'], 'notes': 'sum=30'}}\n"
+                "'source_files': ['data/counts.csv [default]'], 'evidence_basis': 'recomputed', "
+                "'source_locations': [{'source_file': 'data/counts.csv', 'sheet': 'default', "
+                "'data_rows': [1, 2], 'columns': ['n']}], 'notes': 'sum=30'}}\n"
                 "print('__AUDIT_JSON_START__')\n"
                 "print(json.dumps(res))\n"
                 "print('__AUDIT_JSON_END__')\n"
@@ -521,3 +525,46 @@ def test_claim_value_coverage_blocks_partial_counts() -> None:
     assert not _uncovered_claim_values(["6.8%", "41", "605"], {"pct": 6.8, "cases": 41, "total": 605})
     assert _uncovered_claim_values(["90%"], {"individuals": 90}) == ["90%"]
     assert _uncovered_claim_values(["53-63%", "48"], {"individuals": 48}) == ["53-63%"]
+
+def test_tabular_provenance_validates_regions_and_rejects_copied_statistics(tmp_path: Path) -> None:
+    from paper_auditor.reproducibility_agent import (
+        _copies_indexed_result,
+        _format_manifest_summary,
+        _resolve_source_file_citations,
+    )
+
+    data = tmp_path / "paper" / "data"
+    data.mkdir(parents=True)
+    (data / "example.csv").write_text(
+        "contact,reported_frequency,count\n"
+        "audit@example.invalid,0.52,166\nother@example.invalid,0.16,182\n", encoding="utf-8",
+    )
+    index = ingest_paper_folder(data.parent, tmp_path / "out")
+    manifest = {entry.rel_path: entry for entry in index.data_manifest}
+    name = "data/example.csv"
+    location = {
+        "source_file": name, "sheet": "default", "data_rows": [1, 1],
+        "columns": ["reported_frequency", "count"],
+    }
+    valid = _resolve_source_file_citations(index.paper_id, [name], manifest, [location])
+    assert len(valid) == 1
+    assert not _resolve_source_file_citations(
+        index.paper_id, [name], manifest, [{**location, "data_rows": [1, 100]}]
+    )
+    assert not _resolve_source_file_citations(
+        index.paper_id, [name], manifest, [{**location, "columns": ["invented_column"]}]
+    )
+    assert _copies_indexed_result({"frequency": 0.52}, valid, manifest)
+    assert not _copies_indexed_result({"count_sum": 348}, valid, manifest)
+    assert "audit@example.invalid" not in _format_manifest_summary(index)
+
+
+def test_explicit_quantities_in_claim_text_are_required() -> None:
+    from paper_auditor.reproducibility_agent import _claim_quantities, _uncovered_claim_values
+
+    claim = Claim(
+        claim_id=1, claim_type="quantitative", reported_values=["0.52"],
+        claim_text="In Table 1, 83 patients in 30 families had a frequency of 0.52.",
+    )
+    assert _claim_quantities(claim) == ["0.52", "83", "30"]
+    assert _uncovered_claim_values(_claim_quantities(claim), {"frequency": 0.52}) == ["83", "30"]

@@ -18,10 +18,12 @@ from paper_auditor.schemas import (
     ExtractedFigure,
     ExtractedTable,
     IngestedPaper,
+    grounded_quote,
 )
 
 _MAX_CONTEXT_CHARS = 85_000
-_MAX_OCR_ATTACHMENTS = 4
+_MAX_OCR_ATTACHMENTS = 8
+_MAX_CHUNK_EXCERPT = 1800
 
 
 class _RawClaim(BaseModel):
@@ -72,6 +74,7 @@ def _build_indexed_prompt(ingested: IngestedPaper) -> tuple[str, list[Path]]:
             return (2, chunk.page or 0, chunk.paragraph_index)
         return (3, chunk.page or 0, chunk.paragraph_index)
 
+    included_chunks = 0
     for chunk in sorted(ingested.chunks, key=_priority_key):
         if (
             chunk.source_file == ingested.primary_pdf
@@ -82,12 +85,14 @@ def _build_indexed_prompt(ingested: IngestedPaper) -> tuple[str, list[Path]]:
         page_label = f"p.{chunk.page}" if chunk.page is not None else "n/a"
         entry = (
             f"[{chunk.chunk_id} | {chunk.source_file} | {page_label} | "
-            f"sec={chunk.section} | para={chunk.paragraph_index}] {chunk.text}"
+            f"sec={chunk.section} | para={chunk.paragraph_index}] {chunk.text[:_MAX_CHUNK_EXCERPT]}"
         )
         if used_chars + len(entry) + 1 > _MAX_CONTEXT_CHARS - 15_000:
             continue
         lines.append(entry)
         used_chars += len(entry) + 1
+        included_chunks += 1
+    lines.append(f"Indexed text blocks included: {included_chunks} of {len(ingested.chunks)}.")
 
     if ingested.tables:
         lines.append("\n=== EXTRACTED PDF TABLES ===")
@@ -116,14 +121,25 @@ def _build_indexed_prompt(ingested: IngestedPaper) -> tuple[str, list[Path]]:
             ocr_pages.update(rep.needs_ocr_pages)
 
     ocr_images: list[Path] = []
+    selected_pages: set[int] = set()
+    for fig in sorted(ingested.figures, key=lambda f: (f.kind != "page_render", f.page)):
+        if (
+            fig.source_file != ingested.primary_pdf
+            or fig.page not in ocr_pages
+            or fig.page in selected_pages
+        ):
+            continue
+        img_path = Path(fig.image_path)
+        if img_path.is_file():
+            ocr_images.append(img_path)
+            selected_pages.add(fig.page)
+            if len(ocr_images) >= _MAX_OCR_ATTACHMENTS:
+                break
     if ocr_pages:
-        for fig in ingested.figures:
-            if fig.source_file == ingested.primary_pdf and fig.page in ocr_pages:
-                img_path = Path(fig.image_path)
-                if img_path.is_file():
-                    ocr_images.append(img_path)
-                    if len(ocr_images) >= _MAX_OCR_ATTACHMENTS:
-                        break
+        lines.append(
+            f"Scanned pages attached: {sorted(selected_pages)}. "
+            f"Scanned pages unavailable for this request: {sorted(ocr_pages - selected_pages)}."
+        )
 
     instruction = (
         "Extract the 8 to 14 most important verifiable claims from the paper above.\n"
@@ -192,7 +208,7 @@ def _resolve_citations(
                 page=ch.page,
                 section=ch.section,
                 paragraph_index=ch.paragraph_index,
-                quote=quote or ch.text[:250],
+                quote=grounded_quote(quote, ch.text),
             )
         )
 
@@ -210,7 +226,7 @@ def _resolve_citations(
                 source_file=tbl.source_file,
                 page=tbl.page,
                 table_id=tbl.table_id,
-                quote=quote or (tbl.caption or f"Table {tbl.table_id}"),
+                quote=grounded_quote(quote, "\n".join([tbl.caption or "", tbl.markdown])),
             )
         )
 
@@ -228,7 +244,7 @@ def _resolve_citations(
                 source_file=fig.source_file,
                 page=fig.page,
                 figure_id=fig.figure_id,
-                quote=quote or (fig.caption or f"Figure {fig.figure_id}"),
+                quote=grounded_quote(quote, fig.caption or ""),
             )
         )
 
@@ -243,7 +259,7 @@ def _resolve_citations(
                     page=matched.page,
                     section=matched.section,
                     paragraph_index=matched.paragraph_index,
-                    quote=quote or matched.text[:250],
+                    quote=grounded_quote(quote, matched.text),
                 )
             )
 

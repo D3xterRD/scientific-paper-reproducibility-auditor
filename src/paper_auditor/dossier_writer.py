@@ -24,6 +24,8 @@ from paper_auditor.schemas import (
     PaperDossier,
     ReportingGaps,
     ReproducibilityAuditResult,
+    location_is_indexed,
+    quote_is_grounded,
 )
 
 MANDATORY_SECTION_HEADERS: tuple[str, ...] = (
@@ -68,31 +70,20 @@ def _merge_assessments_and_checks(
 
     for contra in fig_audit.claim_contradictions:
         existing = by_id.get(contra.claim_id)
-        if existing is None:
-            by_id[contra.claim_id] = EvidenceAssessment(
-                claim_id=contra.claim_id,
-                verdict="Contradicted",
-                rationale=contra.rationale,
-                citations=list(contra.citations),
+        if existing is not None and existing.verdict == "Verified":
+            existing.verdict = "Cannot be assessed"
+            existing.missing_evidence = "Resolve the conflict between recomputation and visual evidence."
+            existing.rationale = (
+                f"Recomputation: {existing.rationale} | Visual finding: {contra.rationale}"
             )
-        else:
-            existing.verdict = "Contradicted"
-            if contra.rationale not in existing.rationale:
-                existing.rationale = f"{existing.rationale} | Figure/Table audit: {contra.rationale}".strip(
-                    " |"
-                )
-            seen = {(c.chunk_id, c.table_id, c.figure_id, c.source_file) for c in existing.citations}
             for cite in contra.citations:
-                key = (cite.chunk_id, cite.table_id, cite.figure_id, cite.source_file)
-                if key not in seen:
-                    seen.add(key)
+                if cite not in existing.citations:
                     existing.citations.append(cite)
-
-        data_check.failed.append(
+        data_check.not_executed.append(
             CheckEntry(
-                target=f"Claim {contra.claim_id} (Figure/Table check)",
-                status="failed",
-                details=contra.rationale,
+                target=f"Claim {contra.claim_id} (visual follow-up)",
+                status="not_executed",
+                details=f"Uncorroborated visual discrepancy: {contra.rationale}",
                 citations=list(contra.citations),
             )
         )
@@ -257,6 +248,14 @@ def _format_citation(cite: Citation) -> str:
         loc_parts.append(f"figure={cite.figure_id}")
     if cite.line_range:
         loc_parts.append(f"lines={cite.line_range}")
+    if cite.sheet:
+        loc_parts.append(f"sheet={cite.sheet}")
+    if cite.data_rows:
+        loc_parts.append(f"data rows={cite.data_rows[0]}..{cite.data_rows[1]}")
+    if cite.object_name:
+        loc_parts.append(f"object={cite.object_name}")
+    if cite.columns:
+        loc_parts.append(f"columns={', '.join(cite.columns)}")
     prefix = "[" + " | ".join(loc_parts) + "]"
     quote = cite.quote.strip()
     return f'{prefix} — "{quote}"' if quote else prefix
@@ -458,6 +457,25 @@ def validate_dossier(
                     valid = False
                 if not valid:
                     continue
+                if cite.quote:
+                    quoted_sources = []
+                    if chunk:
+                        quoted_sources.append(chunk.text)
+                    if cite.table_id and (table := valid_tables.get(cite.table_id)):
+                        quoted_sources.append("\n".join([table.caption or "", table.markdown]))
+                    if cite.figure_id and (figure := valid_figures.get(cite.figure_id)):
+                        quoted_sources.append(figure.caption or "")
+                    if quoted_sources and not any(
+                        quote_is_grounded(cite.quote, source) for source in quoted_sources
+                    ):
+                        errors.append(f"Claim {assess.claim_id} quote does not appear at its cited source.")
+                        continue
+                if cite.sheet or cite.object_name or cite.data_rows or cite.columns:
+                    entry = manifest.get(cite.source_file)
+                    if entry is None or not location_is_indexed(cite, entry):
+                        errors.append(f"Claim {assess.claim_id} data citation points outside the indexed source.")
+                        continue
+                    has_verified_anchor = True
                 indexed_id = any(identifier is not None for _, identifier, _ in anchors)
                 indexed_page = cite.page is not None and 1 <= cite.page <= page_counts.get(cite.source_file, 0)
                 if indexed_id or indexed_page:
@@ -606,6 +624,48 @@ def write_dossier(
         recommendation=recommendation,
     )
 
+    return _persist_dossier(dossier, ingested, output_root)
+
+
+def write_partial_dossier(
+    ingested: IngestedPaper,
+    claims: ClaimExtractionResult | None,
+    output_root: Path,
+    stage: str,
+) -> tuple[PaperDossier, Path]:
+    """Preserve the seven-section review when a pipeline stage cannot finish."""
+    known_claims = claims.claims if claims is not None else []
+    gap = f"The {stage} stage could not complete. The full audit requires a successful retry."
+    dossier = PaperDossier(
+        paper_id=ingested.paper_id,
+        summary=f"Partial review for {ingested.paper_id}. {gap}",
+        main_claims=known_claims,
+        evidence_check=[
+            EvidenceAssessment(
+                claim_id=claim.claim_id,
+                verdict="Cannot be assessed",
+                rationale=gap,
+                citations=claim.citations,
+                missing_evidence=gap,
+            )
+            for claim in known_claims
+        ],
+        data_and_code_check=DataAndCodeCheck(
+            not_executed=[CheckEntry(target=stage, status="not_executed", details=gap)]
+        ),
+        reporting_gaps=ReportingGaps(missing_information=[gap, *ingested.ingest_warnings]),
+        questions_for_authors=[],
+        recommendation=EditorialRecommendation(
+            decision="Major revision", confidence="Low",
+            justification="The available audit stages do not support a complete editorial assessment.",
+        ),
+    )
+    return _persist_dossier(dossier, ingested, output_root)
+
+
+def _persist_dossier(
+    dossier: PaperDossier, ingested: IngestedPaper, output_root: Path
+) -> tuple[PaperDossier, Path]:
     markdown = render_dossier_markdown(dossier)
     validate_dossier(dossier, markdown, ingested)
 

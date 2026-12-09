@@ -40,7 +40,7 @@ class GeminiClient:
     def _get_client(self) -> genai.Client:
         if self._client is None:
             if not self.settings.gemini_api_key:
-                raise RuntimeError(
+                raise LLMQuotaOrTransportError(
                     "GEMINI_API_KEY is missing. Set it in your environment or local .env file."
                 )
             self._client = genai.Client(

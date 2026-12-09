@@ -229,6 +229,11 @@ def test_validate_dossier_blocks_invalid_citations_and_missing_sections(tmp_path
     with pytest.raises(DossierValidationError, match="zero valid index citations"):
         validate_dossier(bare_file, render_dossier_markdown(bare_file), ingested)
 
+    fabricated = dossier.model_copy(deep=True)
+    fabricated.evidence_check[0].citations[0].quote = "All 100 results matched."
+    with pytest.raises(DossierValidationError, match="quote does not appear"):
+        validate_dossier(fabricated, render_dossier_markdown(fabricated), ingested)
+
     repeated = dossier.model_copy(deep=True)
     repeated.evidence_check.append(repeated.evidence_check[0])
     with pytest.raises(DossierValidationError, match="Duplicate"):
@@ -406,7 +411,9 @@ def test_cli_run_end_to_end_pipeline(monkeypatch: pytest.MonkeyPatch, tmp_path: 
                 "s = int(df['n'].sum())\n"
                 "res = {'1': {'status': 'verified' if s == 30 else 'contradicted', "
                 "'recomputed': {'sum': s}, 'reported': {'sum': 30}, "
-                "'source_files': ['data/vals.csv'], 'notes': f'sum={s}'}}\n"
+                "'source_files': ['data/vals.csv'], 'evidence_basis': 'recomputed', "
+                "'source_locations': [{'source_file': 'data/vals.csv', 'sheet': 'default', "
+                "'data_rows': [1, 2], 'columns': ['n']}], 'notes': f'sum={s}'}}\n"
                 "print('__AUDIT_JSON_START__')\n"
                 "print(json.dumps(res))\n"
                 "print('__AUDIT_JSON_END__')\n"
@@ -551,8 +558,48 @@ def test_full_run_attempts_later_papers_and_reports_partial_failure(
         raise OSError("Fixture read failed")
 
     monkeypatch.setattr(cli, "ingest_paper_folder", broken_ingest)
+
+    def unavailable_collection(*_args, **_kwargs):
+        raise cli.LLMQuotaOrTransportError("Fixture provider unavailable")
+
+    monkeypatch.setattr(cli, "synthesize_collection", unavailable_collection)
     out = tmp_path / "out"
     assert cli.main(["run", str(target), "--out", str(out)]) == 1
     assert attempted == ["a", "b"]
+    for name in ("a", "b"):
+        dossier = PaperDossier.model_validate_json((out / name / "dossier.json").read_text("utf-8"))
+        assert dossier.main_claims == []
+        assert "partial" in dossier.summary.lower()
+
     report = json.loads((out / "run_report.json").read_text(encoding="utf-8"))
     assert set(report["paper_errors"]) == {"a", "b"}
+    assert (out / "collection_summary.md").is_file()
+    assert report["collection_error"]
+
+def test_visual_discrepancy_does_not_override_a_recomputation() -> None:
+    from paper_auditor.dossier_writer import _merge_assessments_and_checks
+    from paper_auditor.schemas import ClaimVisualUpdate
+
+    claim = Claim(claim_id=1, claim_text="The total is 30.", claim_type="quantitative")
+    observed = EvidenceAssessment(claim_id=1, verdict="Verified", rationale="CSV sums to 30.")
+    repro = ReproducibilityAuditResult(paper_id="fixture", assessments=[observed])
+    visual = FigureTableAuditResult(
+        paper_id="fixture",
+        claim_contradictions=[ClaimVisualUpdate(claim_id=1, rationale="The plot appears to show 40.")],
+    )
+    merged, checks = _merge_assessments_and_checks([claim], repro, visual)
+    assert observed.verdict == "Verified"
+    assert merged[0].verdict == "Cannot be assessed"
+    assert "CSV sums to 30" in merged[0].rationale
+    assert checks.not_executed[0].status == "not_executed"
+
+
+def test_collection_cover_pdf_does_not_hide_child_papers(tmp_path: Path) -> None:
+    from paper_auditor.cli import _resolve_paper_dirs
+
+    (tmp_path / "cover.pdf").touch()
+    paths = [tmp_path / name for name in ("astronomy", "economics")]
+    for path in paths:
+        path.mkdir()
+        (path / "article.PDF").touch()
+    assert _resolve_paper_dirs(tmp_path) == paths

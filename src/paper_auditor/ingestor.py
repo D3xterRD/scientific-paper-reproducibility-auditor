@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import json
 import logging
@@ -934,8 +935,9 @@ def _inspect_delimited(path: Path, sep: str) -> list[SheetSummary]:
     last_exc: Exception | None = None
     for enc in encodings:
         try:
-            with path.open("r", encoding=enc, errors="replace") as handle:
-                total_lines = sum(1 for _ in handle)
+            with path.open("r", encoding=enc, newline="") as handle:
+                records = csv.reader(handle, delimiter=sep)
+                total_lines = sum(1 for row in records if row and (len(row) > 1 or row[0].strip()))
             df = pd.read_csv(path, sep=sep, nrows=2500, encoding=enc)
             cols = [str(c) for c in df.columns]
             dtypes = {str(col): str(dtype) for col, dtype in df.dtypes.items()}
@@ -973,7 +975,7 @@ def _inspect_delimited(path: Path, sep: str) -> list[SheetSummary]:
                     sample_rows=sample_rows,
                 )
             ]
-        except (OSError, UnicodeDecodeError, ValueError, pd.errors.ParserError, pd.errors.EmptyDataError) as exc:
+        except (OSError, UnicodeDecodeError, ValueError, csv.Error, pd.errors.ParserError, pd.errors.EmptyDataError) as exc:
             last_exc = exc
     raise RuntimeError(f"Failed to parse delimited file: {last_exc}")
 

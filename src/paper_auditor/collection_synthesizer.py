@@ -154,6 +154,27 @@ def synthesize_collection(
         synthesis_markdown=raw.executive_overview.strip(),
     )
 
+    return _persist_collection(summary, dossiers, output_root)
+
+
+def write_partial_collection(
+    dossiers: list[PaperDossier], output_root: Path
+) -> tuple[CollectionSummary, Path]:
+    paper_ids = [dossier.paper_id for dossier in dossiers]
+    summary = CollectionSummary(
+        paper_ids=paper_ids,
+        shared_file_hashes=_detect_shared_hashes(paper_ids, output_root),
+        additional_evidence_needed=[
+            "A complete collection synthesis was unavailable; inspect each paper dossier."
+        ],
+        synthesis_markdown="Partial collection report. The table records the available dossier outcomes.",
+    )
+    return _persist_collection(summary, dossiers, output_root)
+
+
+def _persist_collection(
+    summary: CollectionSummary, dossiers: list[PaperDossier], output_root: Path
+) -> tuple[CollectionSummary, Path]:
     md_text = render_collection_markdown(summary, dossiers)
     out_dir = output_root.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)

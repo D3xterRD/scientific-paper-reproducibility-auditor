@@ -8,14 +8,14 @@ import time
 from pathlib import Path
 
 from paper_auditor.claim_extractor import extract_claims
-from paper_auditor.collection_synthesizer import synthesize_collection
+from paper_auditor.collection_synthesizer import synthesize_collection, write_partial_collection
 from paper_auditor.config import AuditorSettings, load_settings
-from paper_auditor.dossier_writer import write_dossier
+from paper_auditor.dossier_writer import write_dossier, write_partial_dossier
 from paper_auditor.figure_table_auditor import audit_figures_and_tables
 from paper_auditor.ingestor import _find_primary_pdf, ingest_paper_folder
 from paper_auditor.llm_client import GeminiClient, LLMQuotaOrTransportError
 from paper_auditor.reproducibility_agent import audit_reproducibility
-from paper_auditor.schemas import PaperDossier
+from paper_auditor.schemas import IngestedPaper, PaperDossier
 from paper_auditor.telemetry import TelemetryTracker
 
 
@@ -23,14 +23,17 @@ def _resolve_paper_dirs(target: Path) -> list[Path]:
     """Resolve either a single paper folder or sorted child paper folders."""
     if not target.is_dir():
         return []
-    if _find_primary_pdf(target.resolve()) is not None:
+    if (target / "paper.pdf").is_file() and _find_primary_pdf(target.resolve()) is not None:
         return [target]
-    return [
+    children = [
         path for path in sorted(target.iterdir())
         if path.is_dir() and not path.is_symlink() and not path.name.startswith(".")
         and path.resolve().is_relative_to(target.resolve())
         and _find_primary_pdf(path.resolve()) is not None
     ]
+    if children:
+        return children
+    return [target] if _find_primary_pdf(target.resolve()) is not None else []
 
 
 def _cmd_ingest(target: Path, output_dir: Path) -> int:
@@ -150,6 +153,9 @@ def _cmd_run(
     dossiers: list[PaperDossier] = []
     for pdir in paper_dirs:
         paper_started = time.perf_counter()
+        ingested = IngestedPaper(paper_id=pdir.resolve().name, paper_dir=str(pdir.resolve()))
+        claims = None
+        stage = "ingestion"
         try:
             ingested = ingest_paper_folder(pdir, output_dir, tracker=tracker)
             primary_failed = any(
@@ -158,9 +164,13 @@ def _cmd_run(
             )
             if primary_failed:
                 raise ValueError("The primary PDF could not be parsed.")
+            stage = "claim extraction"
             claims = extract_claims(ingested, llm_client, output_dir)
+            stage = "data and code verification"
             repro = audit_reproducibility(ingested, claims, llm_client, output_dir)
+            stage = "figure and table audit"
             fig_audit = audit_figures_and_tables(ingested, claims, llm_client, output_dir)
+            stage = "dossier assembly"
             dossier, md_path = write_dossier(
                 ingested, claims, repro, fig_audit, llm_client, output_dir
             )
@@ -169,6 +179,12 @@ def _cmd_run(
             message = f"{type(exc).__name__}: {exc}"
             tracker.report.paper_errors[paper_id] = message
             print(f"[error] {paper_id}: {message}", file=sys.stderr)
+            try:
+                dossier, _ = write_partial_dossier(ingested, claims, output_dir, stage)
+            except (OSError, ValueError) as fallback_exc:
+                print(f"[error] {paper_id}: could not save partial dossier: {fallback_exc}", file=sys.stderr)
+            else:
+                dossiers.append(dossier)
             continue
         dossiers.append(dossier)
         tracker.report.paper_duration_seconds[dossier.paper_id] = round(
@@ -184,10 +200,16 @@ def _cmd_run(
 
     if len(dossiers) >= 2:
         try:
+            if not tracker.report.paper_duration_seconds:
+                raise ValueError("No complete dossiers available for collection synthesis.")
             col_summary, col_path = synthesize_collection(dossiers, llm_client, output_dir)
         except (OSError, ValueError, LLMQuotaOrTransportError) as exc:
             tracker.report.collection_error = f"{type(exc).__name__}: {exc}"
             print(f"[error] collection: {tracker.report.collection_error}", file=sys.stderr)
+            try:
+                write_partial_collection(dossiers, output_dir)
+            except (OSError, ValueError) as fallback_exc:
+                print(f"[error] could not save partial collection: {fallback_exc}", file=sys.stderr)
         else:
             print(
                 f"[collection] papers={len(col_summary.paper_ids)} "
@@ -200,7 +222,7 @@ def _cmd_run(
     incomplete = bool(report.paper_errors or report.collection_error)
     status = "Run incomplete" if incomplete else "Run complete"
     print(
-        f"{status} in {report.total_duration_seconds}s | completed={len(dossiers)}/{len(paper_dirs)} "
+        f"{status} in {report.total_duration_seconds}s | completed={len(report.paper_duration_seconds)}/{len(paper_dirs)} "
         f"| est_cost=${report.total_estimated_cost_usd:.6f} | report={report_path.as_posix()}"
     )
     return int(incomplete)

@@ -19,6 +19,7 @@ from paper_auditor.schemas import (
     ExtractedTable,
     FigureTableAuditResult,
     IngestedPaper,
+    grounded_quote,
 )
 
 _MAX_FIGURES_TO_ATTACH = 8
@@ -168,7 +169,7 @@ def _resolve_refs(
                 source_file=fig.source_file,
                 page=fig.page,
                 figure_id=fig.figure_id,
-                quote=trimmed_quote or (fig.caption or fig.figure_id),
+                quote=grounded_quote(trimmed_quote, fig.caption or ""),
             )
         )
 
@@ -183,7 +184,7 @@ def _resolve_refs(
                 source_file=tbl.source_file,
                 page=tbl.page,
                 table_id=tbl.table_id,
-                quote=trimmed_quote or (tbl.caption or tbl.table_id),
+                quote=grounded_quote(trimmed_quote, "\n".join([tbl.caption or "", tbl.markdown])),
             )
         )
 
@@ -200,7 +201,7 @@ def _resolve_refs(
                 page=ch.page,
                 section=ch.section,
                 paragraph_index=ch.paragraph_index,
-                quote=trimmed_quote or ch.text[:250],
+                quote=grounded_quote(trimmed_quote, ch.text),
             )
         )
 

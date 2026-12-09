@@ -220,3 +220,10 @@ def test_ingest_keeps_ids_unique_for_similar_supplement_names(tmp_path: Path) ->
     assert len({item.chunk_id for item in ingested.chunks}) == len(ingested.chunks)
     assert len({item.image_path for item in ingested.figures}) == len(ingested.figures)
     assert any(item.chunk_id.startswith("paper_pdf__") for item in ingested.chunks)
+
+def test_manifest_counts_logical_csv_records(tmp_path: Path) -> None:
+    from paper_auditor.ingestor import _inspect_delimited
+
+    data = tmp_path / "records.csv"
+    data.write_text('id,note\nA,"two\nlines"\nB,plain\n', encoding="utf-8")
+    assert _inspect_delimited(data, ",")[0].n_rows == 2

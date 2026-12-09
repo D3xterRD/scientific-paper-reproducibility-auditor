@@ -10,7 +10,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from paper_auditor.llm_client import GeminiClient
 from paper_auditor.sandbox import SandboxRunner
@@ -25,6 +25,7 @@ from paper_auditor.schemas import (
     IngestedPaper,
     ReproducibilityAuditResult,
     SandboxExecutionResult,
+    location_is_indexed,
 )
 
 
@@ -76,7 +77,7 @@ def _format_manifest_summary(ingested: IngestedPaper) -> str:
                 footer_info = (
                     f" data_row_count={sh.data_row_count} "
                     f"trailing_note_rows={sh.trailing_note_rows} "
-                    f"trailing_notes_preview={json.dumps(sh.trailing_notes_preview, ensure_ascii=False)}"
+
                 )
             elif sh.data_row_count and sh.data_row_count != sh.n_rows:
                 footer_info = f" data_row_count={sh.data_row_count}"
@@ -90,28 +91,13 @@ def _format_manifest_summary(ingested: IngestedPaper) -> str:
                 f"header_row_1based={sh.header_row_1based}{hdr_note} row_range={sh.row_range}"
                 f"{footer_info} columns={sh.columns}"
             )
-            if sh.categorical_values:
-                blocks.append(
-                    f"  categorical_values={json.dumps(sh.categorical_values, ensure_ascii=False)[:600]}"
-                )
-            if sh.sample_rows:
-                blocks.append(f"  sample_rows={json.dumps(sh.sample_rows[:3], ensure_ascii=False)[:700]}")
         for robj in entry.r_objects:
             blocks.append(
                 f"  r_object={robj.name!r} type={robj.r_type} shape={robj.shape_or_length} "
                 f"columns={robj.columns[:20]}"
             )
-            if robj.categorical_values:
-                blocks.append(
-                    f"  categorical_values={json.dumps(robj.categorical_values, ensure_ascii=False)[:600]}"
-                )
-            if robj.sample_preview:
-                blocks.append(f"  preview={robj.sample_preview[:500]}")
         if entry.line_range:
             blocks.append(f"  line_range={entry.line_range}")
-            if entry.preview_lines and entry.file_type in {"python_script", "r_script", "rd_doc"}:
-                snippet = " | ".join(entry.preview_lines[:10])[:500]
-                blocks.append(f"  preview={snippet}")
 
     if ingested.tables:
         blocks.append("\nEXTRACTED PDF TABLES (summary reference):")
@@ -171,7 +157,7 @@ def _build_plan_prompt(ingested: IngestedPaper, claims_result: ClaimExtractionRe
         "Before ANY row counting or filtering (len(df), df[col] != X), ALWAYS drop blank and "
         "trailing footnote rows (e.g. slice df = df.iloc[:data_row_count] when trailing_note_rows "
         "> 0, and/or filter df = df.dropna(how='all') and df = df.dropna(subset=[measured_col]) "
-        "or df[df.notna().sum(axis=1) >= 2] for wide tables), and apply categorical_values "
+        "or df[df.notna().sum(axis=1) >= 2] for wide tables), and apply locally observed category "
         "filtering (e.g. excluding 'Normal' controls or non-mutation rows such as Type != 'Mut'). "
         "For .rda files, rdata.read_rda(path) ALREADY returns pandas DataFrames — NEVER call "
         "rdata.conversion.convert() on them.\n"
@@ -216,7 +202,14 @@ def _build_plan_prompt(ingested: IngestedPaper, claims_result: ClaimExtractionRe
         "     print('__AUDIT_JSON_END__')\n"
         "   where results maps str(claim_id) to:\n"
         "     {'status': 'verified'|'contradicted'|'cannot_be_assessed', "
-        "'recomputed': {...}, 'reported': {...}, 'source_files': ['data/...'], 'notes': '...'}\n"
+        "'recomputed': {...}, 'reported': {...}, 'source_files': ['data/...'], "
+        "'source_locations': [{'source_file': 'data/...', 'sheet': 'default', "
+        "'data_rows': [1, 2], 'columns': ['measurement']}], "
+        "'evidence_basis': 'recomputed', 'notes': '...'}\n"
+        "Use one source_locations entry per dataset with the exact data rows (1-based, after "
+        "header) and columns read. For CSV or TSV use sheet 'default'. For RData cite "
+        "object_name and columns instead of sheet/data_rows. If only reading a reported "
+        "result, use evidence_basis='consistency' and status='cannot_be_assessed'.\n"
     )
 
 
@@ -303,25 +296,56 @@ def _resolve_source_file_citations(
     paper_id: str,
     source_files: list[str],
     manifest_map: dict[str, DataFileEntry],
-    claim: Claim,
+    raw_locations: Any,
 ) -> list[Citation]:
-    """Combine claim paper citations with verified manifest file citations."""
-    combined = list(claim.citations)
-    seen_files = {c.source_file for c in combined}
-    for rel in source_files:
-        norm = _normalize_manifest_path(rel)
-        entry = manifest_map.get(norm)
-        if entry is not None and norm not in seen_files:
-            seen_files.add(norm)
-            combined.append(
-                Citation(
-                    paper_id=paper_id,
-                    source_file=entry.rel_path,
-                    line_range=entry.line_range,
-                    quote=f"Manifest sha256={entry.sha256[:12]}",
-                )
+    """Attach precise locations checked against the ingested file manifest."""
+    if not isinstance(raw_locations, list):
+        return []
+    cites = []
+    for raw in raw_locations:
+        if not isinstance(raw, dict) or not isinstance(raw.get("source_file"), str):
+            continue
+        source = _normalize_manifest_path(raw["source_file"])
+        if source not in source_files:
+            continue
+        try:
+            cite = Citation(
+                paper_id=paper_id, source_file=source,
+                sheet=raw.get("sheet"), data_rows=raw.get("data_rows"),
+                columns=raw.get("columns", []), object_name=raw.get("object_name"),
             )
-    return combined
+        except ValidationError:
+            continue
+        if location_is_indexed(cite, manifest_map[source]) and cite not in cites:
+            cites.append(cite)
+    return cites
+
+
+def _copies_indexed_result(
+    values: dict[str, Any], cites: list[Citation], manifest_map: dict[str, DataFileEntry]
+) -> bool:
+    """Treat direct copies of values from the indexed preview as table consistency."""
+    observed_cells: set[Decimal] = set()
+    summary_terms = {"reported", "mean", "median", "frequency", "rate", "pct", "percentage", "proportion"}
+    for cite in cites:
+        aggregate_columns = [
+            col for col in cite.columns
+            if set(re.split(r"[^a-z]+", col.lower())) & summary_terms
+        ]
+        for sheet in manifest_map[cite.source_file].sheets:
+            if sheet.sheet_name != cite.sheet or not cite.data_rows:
+                continue
+            first, last = cite.data_rows
+            for row in sheet.sample_rows[first - 1:last]:
+                for column in aggregate_columns:
+                    parsed = _numeric_metrics({"cell": row.get(column)})
+                    if parsed:
+                        observed_cells.add(parsed["cell"][0])
+    metrics = _numeric_metrics({
+        key: v for key, v in values.items()
+        if key != "reported" and isinstance(v, (int, float)) and not isinstance(v, bool)
+    })
+    return bool(metrics) and all(number in observed_cells for number, _ in (metrics or {}).values())
 
 
 def _has_numeric_computation(recomputed: dict[str, Any]) -> bool:
@@ -422,6 +446,17 @@ def _numeric_metrics(values: dict[str, Any]) -> dict[str, tuple[Decimal, bool]] 
 
 def _is_rate_metric(key: str) -> bool:
     return bool(set(re.split(r"[_ -]+", key)) & {"pct", "percent", "percentage", "rate"})
+
+
+def _claim_quantities(claim: Claim) -> list[str]:
+    """Include explicit numbers in the claim even if extraction omitted them from its list."""
+    prose = re.sub(r"\b(?:fig(?:ure)?\.?|table|appendix|section)\s+[A-Z]?\d+[a-z]?\b", "", claim.claim_text, flags=re.IGNORECASE)
+    quantities = re.findall(
+        r"(?<![\w.])[+-]?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?"
+        r"(?:[eE][+-]?[0-9]+)?(?:\s*%)?(?!\w)",
+        prose,
+    )
+    return list(dict.fromkeys([*claim.reported_values, *(value.strip() for value in quantities)]))
 
 
 def _uncovered_claim_values(claim_values: list[str], reported: Any) -> list[str]:
@@ -638,11 +673,20 @@ def _synthesize_assessments(
             has_numeric = _has_numeric_computation(recomputed_dict)
             comparisons = _reported_numeric_comparisons(recomputed_dict)
             uncovered = _uncovered_claim_values(
-                claim.reported_values, recomputed_dict.get("reported")
+                _claim_quantities(claim), recomputed_dict.get("reported")
             )
-            citations = _resolve_source_file_citations(
-                ingested.paper_id, valid_data_files, manifest_map, claim
+            data_citations = _resolve_source_file_citations(
+                ingested.paper_id, valid_data_files, manifest_map, raw_res.get("source_locations")
             )
+            citations = [*claim.citations, *data_citations]
+            precise = bool(valid_data_files) and set(valid_data_files) == {
+                cite.source_file for cite in data_citations
+            }
+            independent = (
+                raw_res.get("evidence_basis") == "recomputed"
+                and not _copies_indexed_result(recomputed_dict, data_citations, manifest_map)
+            )
+            claim_anchored = bool(claim.citations)
 
             # Guardrail: Verified/Contradicted verdicts MUST cite an actual data/supplement file,
             # carry numeric recomputed values, have non-empty citations, and not diverge grossly.
@@ -653,8 +697,9 @@ def _synthesize_assessments(
             )
             if (
                 raw_status == "verified"
-                and citations
-                and valid_data_files
+                and claim_anchored
+                and precise
+                and independent
                 and has_numeric
                 and comparisons
                 and not uncovered
@@ -682,8 +727,9 @@ def _synthesize_assessments(
                 )
             elif (
                 raw_status == "contradicted"
-                and citations
-                and valid_data_files
+                and claim_anchored
+                and precise
+                and independent
                 and has_numeric
                 and comparisons
                 and not uncovered
@@ -713,7 +759,9 @@ def _synthesize_assessments(
                 if not script_exc and _looks_like_runtime_exception_note(notes):
                     script_exc = f"Key/Runtime error: {notes}"
                 is_guardrail_reject = raw_status in {"verified", "contradicted"} and (
-                    not valid_data_files
+                    not claim_anchored
+                    or not precise
+                    or not independent
                     or not has_numeric
                     or not comparisons
                     or bool(uncovered)
@@ -725,6 +773,10 @@ def _synthesize_assessments(
                         "Rejected inconsistent 'verified' verdict where recomputed and reported "
                         f"values diverge sharply ({gross_mismatch})."
                     )
+                elif is_guardrail_reject and not precise:
+                    reason = "The data source has no verified sheet, data rows and columns, or R object location."
+                elif is_guardrail_reject and not independent:
+                    reason = "The evidence supports table consistency only, without an independent recomputation."
                 elif is_guardrail_reject and uncovered:
                     reason = f"Verification did not cover the reported quantities: {', '.join(uncovered)}."
                 elif is_guardrail_reject:
@@ -900,13 +952,15 @@ def audit_reproducibility(
             repair_prompt = (
                 "Your verification script failed or violated sandbox rules.\n"
                 f"EXIT_CODE: {run1.exit_code}\n"
-                f"PER_CLAIM_EXCEPTIONS: {json.dumps(claim_exceptions, ensure_ascii=False)}\n"
+                f"CLAIMS_WITH_EXCEPTIONS: {sorted(claim_exceptions)}\n"
                 f"GROSS_VERIFIED_MISMATCHES: {json.dumps(gross_mismatches, ensure_ascii=False)}\n"
                 f"CHEAT_EXCEPT_HANDLER_DETECTED: {has_cheat_except}\n"
-                f"STDERR:\n{run1.stderr[:2000]}\n"
-                f"STDOUT:\n{run1.stdout[:1000]}\n\n"
+                                "Inspect the failed operations in the script. Runtime output is retained "
+                "locally and is not included in the repair request.\n"
                 f"ORIGINAL SCRIPT:\n```python\n{script}\n```\n\n"
                 f"{_format_manifest_summary(ingested)[:16000]}\n\n"
+                "Preserve exact source_locations and evidence_basis on every decisive result. "
+                "Use 1-based data_rows excluding headers and the exact sheet and columns. "
                 "Fix the Python script cleanly: ALWAYS pass skiprows = header_row_1based - 1 when "
                 "header_row_1based > 1, NEVER use assert, NEVER hardcode 'status': 'verified' "
                 "without explicit if/else numeric comparison (use round() instead of int()), "
