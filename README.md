@@ -92,18 +92,20 @@ The stored benchmark report records an earlier run of all five papers. Its verdi
 
 Per-paper wall-clock measurements for new full runs are recorded in run_report.json alongside the per-stage model costs. To check a local installation, run the pytest suite, Ruff and mypy. The Docker integration check validates network isolation when the image is available and validates refusal to run code on the host otherwise.
 
-## Post-run audit and stress checks
+## Docker benchmark and post-run validation
 
-Docker run **6f8169eeb1be** completed all five starter papers in **236.00 s** at an estimated **USD 0.033949**. Google Gemini recorded 18 calls to `gemini-3.5-flash-lite` and 5 to `gemini-3.1-flash-lite`. That run predates the current fixes.
+Docker run **35dcfea27f47** produced five dossiers and a collection summary in **185.08 s** at an estimated **USD 0.036257**. Google Gemini recorded 21 calls to gemini-3.5-flash-lite and 3 to gemini-3.1-flash-lite. All five dossiers passed structural and citation validation, and all five empty-input controls completed in Docker. The preceding run, 6f8169eeb1be, took 236.00 s at an estimated USD 0.033949.
 
 | Paper | Wall time | Estimated USD |
 | --- | ---: | ---: |
-| Meigs | 35.01 s | 0.007607 |
-| Cohen | 51.08 s | 0.004789 |
-| Strittmatter | 38.91 s | 0.004710 |
-| Parsons | 49.15 s | 0.006963 |
-| Mathys | 53.25 s | 0.009210 |
+| Meigs | 29.39 s | 0.006689 |
+| Cohen | 35.32 s | 0.005880 |
+| Strittmatter | 34.81 s | 0.004929 |
+| Parsons | 38.09 s | 0.007338 |
+| Mathys | 45.42 s | 0.010783 |
 
-The post-run review rejected two automated contradictions because their rates described different cohorts. The current comparator rejects incompatible denominators when exposed in the compared metrics. The review also strengthened source-coordinate checks, structured response validation, failure recovery, and handling of fresh inputs. The previous outputs remain historical evidence. A fresh Docker collection run on this revision is pending.
+The run reported 7 Verified, 1 Contradicted, and 39 Cannot be assessed. Cohen and Parsons no longer reported contradictions from the mismatched cohorts. In Mathys, the generated script summed six entries in a supplementary summary to 70,346 and compared them with the paper's total of 80,660 without establishing complete coverage.
 
-The revised code passed 34 tests, Ruff and mypy. The synthetic stress script uses no API key, competition dataset or Docker. Run it after installing the package with `python scripts/stress_audit.py`. See the [technical audit](docs/audit-report.md) for the workload and remaining limits.
+The current comparator treats a mismatch in a scope total as insufficient evidence for contradiction, even if a companion metric matches. Replaying the saved Mathys sandbox output through the current verdict code returned Cannot be assessed. The benchmark above used the preceding revision. A fresh Docker run is needed to measure the effect of this follow-up across all five papers.
+
+The revision passed 35 tests, Ruff and mypy. The synthetic stress script uses no API key, competition dataset or Docker. Run it after installing the package with `python scripts/stress_audit.py`. See the [technical audit](docs/audit-report.md) for the workload and remaining limits.
