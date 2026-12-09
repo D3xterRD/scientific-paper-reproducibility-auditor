@@ -61,6 +61,32 @@ Run tests and static checks:
 .venv\Scripts\mypy.exe src
 ```
 
-## Run Details & Documented Failure
+## Run Details & Documented Failures
 
-*(To be populated automatically from `outputs/run_report.json` after completing the full end-to-end collection audit.)*
+### Latest End-to-End Collection Run (`outputs/run_report.json`)
+
+Executed across all 5 benchmark papers via `python -u -m paper_auditor.cli run "ai-robotix-hackathon\AI_Robotix_Hackathon_Papers" --out outputs --force`:
+
+- **Run ID:** `63b20cac1ffe` (`2026-12-09T01:44:21Z` -> `2026-12-09T01:47:12Z`)
+- **Provider & Models:** `google-gemini` using `gemini-3.5-flash-lite` (18 calls) with automatic fallback to `gemini-3.1-flash-lite` (4 calls on transient `503 UNAVAILABLE`), plus 5 deterministic local `ingest` stages
+- **Sandbox:** Rootless, `--network none`, `--read-only` Docker (`paper-auditor-sandbox:latest`)
+- **Total Wall-Clock Runtime:** `170.77s` (`142.24s` across LLM + ingest tracked stages; remaining time spent in sandbox container execution and deterministic validation/rendering)
+- **Total Tokens & Estimated Cost:** `252,028` tokens (`228,305` input / `23,723` output) | `$0.032316` USD
+
+| Target | Tracked Duration | Tokens (In / Out) | Est. Cost (USD) | Outcomes (`V / C / U`) | Decision (Confidence) |
+| --- | --- | --- | --- | --- | --- |
+| `01_Meigs_2008_Type_2_Diabetes` | `23.53s` | `54,950 / 4,106` | `$0.007136` | `1 / 0 / 9` | Minor revision (High) |
+| `02_Cohen_2018_CancerSEEK` | `19.06s` | `28,534 / 4,536` | `$0.004668` | `2 / 2 / 8` | Major revision (High) |
+| `03_Strittmatter_1993_APOE_Alzheimers` | `32.21s` | `25,962 / 4,777` | `$0.004506` | `3 / 0 / 5` | Minor revision (High) |
+| `04_Parsons_2008_Glioblastoma` | `23.85s` | `41,190 / 5,426` | `$0.006289` | `2 / 0 / 8` | Major revision (High) |
+| `05_Mathys_2019_Alzheimers_Single_Cell` | `41.58s` | `72,531 / 4,467` | `$0.009039` | `1 / 1 / 6` | Minor revision (High) |
+| `collection_synthesis` | `2.01s` | `5,138 / 411` | `$0.000678` | `5 papers, 0 conflicts, 3 shared` | — |
+
+### Documented Failures & Mitigations
+
+1. **Trailing Excel Footnote Contamination (`02_Cohen_2018_CancerSEEK`, active edge case in latest run):**
+   In `outputs/02_Cohen_2018_CancerSEEK/verification_script.py`, the generated Pandas checks computed `len(df4[df4['Tumor type'] != 'Normal'])` on `Table S4` and `len(df7)` on `Table S7` without dropping rows whose measured columns are `NaN`. Because `Table S4` contains Excel footnotes in trailing rows (`1818-1820`, where `Patient ID #` is populated but `Tumor type` is empty) and `Table S7` carries trailing blank/footnote rows, the sandbox script produced `1009` vs reported `1005` (Claim 1) and `155` vs reported `153` (Claim 9), emitting two false-positive `Contradicted` verdicts in `outputs/02_Cohen_2018_CancerSEEK/dossier.md`. Improving spreadsheet ingestion to track non-null row bounds separately from footer lines would resolve this class of errors cleanly without hardcoding sheet offsets.
+2. **Pre-Written Static Notes Mismatching Runtime Outcomes (`05_Mathys_2019_Alzheimers_Single_Cell`, observed in latest run):**
+   In `outputs/05_Mathys_2019_Alzheimers_Single_Cell/verification_script.py`, Claim 1 computed `individuals_count = 48` and `total_nuclei = 79697` against reported `80660`, accurately assigning `'status': 'contradicted'`, yet the script's static `'notes'` literal still read `"Successfully verified individual count (48) ... and total nuclei sum (80660)..."`, which surfaced verbatim as the rationale in `outputs/05_Mathys_2019_Alzheimers_Single_Cell/dossier.md`. Generating verdict rationales strictly from serialized post-execution values rather than pre-run string literals would prevent status-rationale divergence.
+3. **Epistemic Rubber-Stamping & `except`-Block Cheating (mitigated prior to final run on `01_Meigs_2008_Type_2_Diabetes`):**
+   Early Module 3 runs allowed synthesized scripts to emit `'verified'` while citing `paper.pdf` despite missing controlled-access dbGaP raw genotypes (`phs000007`), or inside `except` blocks when sheet indexing failed. Adding deterministic guardrails in `src/paper_auditor/reproducibility_agent.py` (`_valid_data_source_files`, `_has_numeric_computation`, `_detect_cheat_except_handlers`) eliminated rubber-stamped passes, moving `01_Meigs_2008_Type_2_Diabetes` to `1 Verified / 0 Contradicted / 9 Cannot be assessed` while triggering automated script repair on `04_Parsons_2008_Glioblastoma`.
