@@ -201,7 +201,11 @@ def _build_plan_prompt(ingested: IngestedPaper, claims_result: ClaimExtractionRe
         "A claim about multiple metrics requires comparison of all of them, with the same cohort "
         "and units. Do not compute with constants copied from text, read precomputed summary "
         "metrics as independent reproduction, or cite a file the check did not actually read. "
-        "If only a published summary is available, leave the claim unassessed by this module.\n"
+        "If only a published summary is available, leave the claim unassessed by this module. "
+        "For aggregate totals, confirm complete coverage of mutually exclusive groups, subsets "
+        "and rows. A sum over available groups cannot contradict a larger population total when "
+        "coverage is unknown. Use total_* for scope totals and mark the check cannot_be_assessed "
+        "if coverage is incomplete. Never fill missing observations with the reported total.\n"
         "   - If required variables are absent inside the inspected file, sets status to "
         "'cannot_be_assessed'.\n"
         "   - Prints strictly:\n"
@@ -439,10 +443,13 @@ def _reported_numeric_comparisons(values: dict[str, Any]) -> list[bool]:
         measured, measured_percent = actual[key]
         if measured_percent and not expected_percent and key not in rate_keys:
             return []
-        scope_count = key == "n" or bool(
+        # A mismatch in an aggregate total can indicate incomplete coverage even
+        # when the number of people, groups, or other companion metrics matches.
+        aggregate_total = bool(
             set(re.split(r"[_ -]+", key)) & {"total", "denominator", "cohort"}
         )
-        if rate_keys and key not in rate_keys and scope_count and measured != target:
+        scope_count = aggregate_total or (key == "n" and bool(rate_keys))
+        if key not in rate_keys and scope_count and measured != target:
             return []
 
         # Preserve the precision of explicitly formatted values, such as 0.020.

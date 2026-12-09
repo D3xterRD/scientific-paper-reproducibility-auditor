@@ -492,3 +492,20 @@ def test_reported_numeric_comparison_bounds_extreme_inputs() -> None:
     assert not _reported_numeric_comparisons({
         "n": 1, "reported": {"n": "9" * 60}
     })
+
+def test_partial_aggregate_cannot_contradict_full_population_total() -> None:
+    assert not _reported_numeric_comparisons({
+        "individuals": 48, "total_cells": 70346,
+        "reported": {"individuals": 48, "total_cells": 80660},
+    })
+    assert not _reported_numeric_comparisons({
+        "total_records": 70346, "reported": {"total_records": 80660}
+    })
+    assert _reported_numeric_comparisons({
+        "individuals": 48, "total_cells": 80660,
+        "reported": {"individuals": 48, "total_cells": 80660},
+    }) == [True, True]
+    assert _reported_numeric_comparisons({
+        "total_items": 100, "positive": 30,
+        "reported": {"total_items": 100, "positive": 40},
+    }) == [True, False]
