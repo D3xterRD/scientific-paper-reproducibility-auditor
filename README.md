@@ -61,6 +61,11 @@ Run tests and static checks:
 .venv\Scripts\mypy.exe src
 ```
 
+Each CLI invocation reads the current inputs and recomputes its stages. The compatibility flag
+`--force` remains accepted. Use a dedicated output directory outside the paper folders to keep
+input evidence and generated artifacts apart, and use separate output directories for concurrent
+invocations.
+
 ## Historical run details
 
 The stored benchmark report records an earlier run of all five papers. Its verdicts predate the current validation rules and should not be used as final submission results. To regenerate the dossiers and collection summary, build the sandbox image and use a new output directory with the command above. The repository excludes competition inputs and generated artifacts.
@@ -86,3 +91,19 @@ The stored benchmark report records an earlier run of all five papers. Its verdi
 - **Evidence and sandbox scope.** Ingestion excludes files named as post-publication notices. Treat any outside evaluations mentioned in the provided inputs as out of scope. If Docker or its image is unavailable, verification code is left unexecuted. R scripts are listed as pending because the sandbox image contains Python only.
 
 Per-paper wall-clock measurements for new full runs are recorded in run_report.json alongside the per-stage model costs. To check a local installation, run the pytest suite, Ruff and mypy. The Docker integration check validates network isolation when the image is available and validates refusal to run code on the host otherwise.
+
+## Post-run audit and stress checks
+
+Docker run **6f8169eeb1be** completed all five starter papers in **236.00 s** at an estimated **USD 0.033949**. Google Gemini recorded 18 calls to `gemini-3.5-flash-lite` and 5 to `gemini-3.1-flash-lite`. That run predates the current fixes.
+
+| Paper | Wall time | Estimated USD |
+| --- | ---: | ---: |
+| Meigs | 35.01 s | 0.007607 |
+| Cohen | 51.08 s | 0.004789 |
+| Strittmatter | 38.91 s | 0.004710 |
+| Parsons | 49.15 s | 0.006963 |
+| Mathys | 53.25 s | 0.009210 |
+
+The post-run review rejected two automated contradictions because their rates described different cohorts. The current comparator rejects incompatible denominators when exposed in the compared metrics. The review also strengthened source-coordinate checks, structured response validation, failure recovery, and handling of fresh inputs. The previous outputs remain historical evidence. A fresh Docker collection run on this revision is pending.
+
+The revised code passed 34 tests, Ruff and mypy. The synthetic stress script uses no API key, competition dataset or Docker. Run it after installing the package with `python scripts/stress_audit.py`. See the [technical audit](docs/audit-report.md) for the workload and remaining limits.
