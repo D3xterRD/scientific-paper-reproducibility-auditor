@@ -666,22 +666,69 @@ def _make_unique_headers(raw_headers: list[Any]) -> list[str]:
     return result
 
 
+def _is_non_empty_cell(val: Any) -> bool:
+    safe = _json_safe(val)
+    return safe is not None and str(safe).strip() != ""
+
+
 def _detect_header_row_index(preview_rows: list[list[Any]]) -> int:
-    """Pick the most plausible header row in spreadsheets with title banners."""
-    for idx, row in enumerate(preview_rows[:15]):
-        non_empty = [c for c in row if _json_safe(c) is not None and str(c).strip() != ""]
-        if len(non_empty) >= 2:
-            # Prefer rows where multiple cells look like field labels rather than one long title.
-            if len(non_empty) == 1:
+    """Pick the most plausible header row, handling title banners and multi-row headers."""
+    window = preview_rows[:12]
+    max_cells = max((sum(1 for c in r if _is_non_empty_cell(c)) for r in window), default=0)
+    best_idx = 0
+    best_score = -1.0
+
+    for idx, row in enumerate(window):
+        vals = [_json_safe(c) for c in row]
+        non_empty = [v for v in vals if v is not None and str(v).strip() != ""]
+        if len(non_empty) < 2:
+            continue
+        density = len(non_empty) / max(1, max_cells)
+        if density < 0.60 and len(non_empty) < 4:
+            continue
+        str_count = sum(1 for v in non_empty if isinstance(v, str))
+        score = len(non_empty) + 0.5 * str_count - 0.01 * idx
+        if score > best_score:
+            best_score = score
+            best_idx = idx
+    return best_idx
+
+
+def _extract_categorical_values(
+    headers: list[str],
+    scanned_rows: list[list[Any]],
+) -> dict[str, list[str]]:
+    """Summarize low-cardinality string values (2..12 distinct entries) across scanned rows."""
+    cats: dict[str, list[str]] = {}
+    if not scanned_rows:
+        return cats
+    width = len(headers)
+    for col_idx, col_name in enumerate(headers):
+        seen: set[str] = set()
+        valid = True
+        for row in scanned_rows:
+            if col_idx >= len(row):
                 continue
-            return idx
-    return 0
+            val = _json_safe(row[col_idx])
+            if val is None or isinstance(val, (int, float, bool)):
+                continue
+            s = str(val).strip()
+            if not s or len(s) > 40:
+                continue
+            seen.add(s)
+            if len(seen) > 12:
+                valid = False
+                break
+        if valid and 2 <= len(seen) <= 12 and col_idx < width:
+            cats[col_name] = sorted(seen)
+    return cats
 
 
 def _build_sheet_summary_from_rows(
     *,
     sheet_name: str,
     preview_rows: list[list[Any]],
+    scanned_data_rows: list[list[Any]] | None = None,
     total_rows: int,
     total_cols: int,
 ) -> SheetSummary:
@@ -705,13 +752,21 @@ def _build_sheet_summary_from_rows(
         padded = (row + [None] * width)[:width]
         sample_dicts.append({headers[i]: _json_safe(padded[i]) for i in range(width)})
 
+    cat_source = (
+        scanned_data_rows[header_idx + 1 :]
+        if scanned_data_rows is not None
+        else preview_rows[header_idx + 1 :]
+    )
+    categorical_values = _extract_categorical_values(headers, cat_source)
     effective_data_rows = max(0, total_rows - (header_idx + 1))
     row_range = f"{header_idx + 2}..{total_rows}" if effective_data_rows > 0 else "0..0"
     return SheetSummary(
         sheet_name=sheet_name,
         n_rows=effective_data_rows,
         n_cols=max(total_cols, len(headers)),
+        header_row_1based=header_idx + 1,
         columns=headers,
+        categorical_values=categorical_values,
         row_range=row_range,
         sample_rows=sample_dicts,
     )
@@ -725,13 +780,14 @@ def _inspect_delimited(path: Path, sep: str) -> list[SheetSummary]:
         try:
             with path.open("r", encoding=enc, errors="replace") as handle:
                 total_lines = sum(1 for _ in handle)
-            df = pd.read_csv(path, sep=sep, nrows=200, encoding=enc)
+            df = pd.read_csv(path, sep=sep, nrows=2500, encoding=enc)
             cols = [str(c) for c in df.columns]
             dtypes = {str(col): str(dtype) for col, dtype in df.dtypes.items()}
             sample_rows = [
                 {str(k): _json_safe(v) for k, v in rec.items()}
                 for rec in df.head(5).to_dict(orient="records")
             ]
+            categorical_values = _extract_categorical_values(cols, df.values.tolist())
             n_rows = max(0, total_lines - 1)
             row_range = f"1..{n_rows}" if n_rows > 0 else "0..0"
             return [
@@ -739,8 +795,10 @@ def _inspect_delimited(path: Path, sep: str) -> list[SheetSummary]:
                     sheet_name="default",
                     n_rows=n_rows,
                     n_cols=len(cols),
+                    header_row_1based=1,
                     columns=cols,
                     dtypes=dtypes,
+                    categorical_values=categorical_values,
                     row_range=row_range,
                     sample_rows=sample_rows,
                 )
@@ -752,26 +810,28 @@ def _inspect_delimited(path: Path, sep: str) -> list[SheetSummary]:
 
 def _inspect_xlsx(path: Path) -> list[SheetSummary]:
     """Inspect .xlsx sheets in read-only mode so large multi-MB workbooks stay fast."""
+    scan_limit = 2500 if path.stat().st_size <= 8_000_000 else 100
     wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
     try:
         summaries: list[SheetSummary] = []
         for name in wb.sheetnames:
             ws = wb[name]
-            preview: list[list[Any]] = []
+            scanned: list[list[Any]] = []
             max_seen_cols = 0
             for idx, row in enumerate(ws.iter_rows(values_only=True)):
                 row_list = list(row)
                 max_seen_cols = max(max_seen_cols, len(row_list))
-                if idx < 25:
-                    preview.append(row_list)
+                if idx < scan_limit:
+                    scanned.append(row_list)
                 else:
                     break
-            total_rows = int(ws.max_row) if ws.max_row is not None else len(preview)
+            total_rows = int(ws.max_row) if ws.max_row is not None else len(scanned)
             total_cols = int(ws.max_column) if ws.max_column is not None else max_seen_cols
             summaries.append(
                 _build_sheet_summary_from_rows(
                     sheet_name=name,
-                    preview_rows=preview,
+                    preview_rows=scanned[:25],
+                    scanned_data_rows=scanned,
                     total_rows=total_rows,
                     total_cols=total_cols,
                 )
@@ -788,11 +848,12 @@ def _inspect_xls(path: Path) -> list[SheetSummary]:
         summaries: list[SheetSummary] = []
         for sheet_name in wb.sheet_names():
             ws = wb.sheet_by_name(sheet_name)
-            preview = [ws.row_values(r) for r in range(min(ws.nrows, 25))]
+            scanned = [ws.row_values(r) for r in range(min(ws.nrows, 2500))]
             summaries.append(
                 _build_sheet_summary_from_rows(
                     sheet_name=sheet_name,
-                    preview_rows=preview,
+                    preview_rows=scanned[:25],
+                    scanned_data_rows=scanned,
                     total_rows=ws.nrows,
                     total_cols=ws.ncols,
                 )
@@ -813,12 +874,14 @@ def _inspect_rda(path: Path) -> list[RObjectSummary]:
                 {str(k): _json_safe(v) for k, v in rec.items()}
                 for rec in obj.head(3).to_dict(orient="records")
             ]
+            cats = _extract_categorical_values(cols, obj.head(2500).values.tolist())
             summaries.append(
                 RObjectSummary(
                     name=str(obj_name),
                     r_type="DataFrame",
                     shape_or_length=f"{obj.shape[0]}x{obj.shape[1]}",
                     columns=cols,
+                    categorical_values=cats,
                     sample_preview=json.dumps(head_records, ensure_ascii=False)[:600],
                 )
             )

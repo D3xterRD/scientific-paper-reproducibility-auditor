@@ -135,3 +135,26 @@ def test_heading_candidate_rejects_ocr_noise() -> None:
     assert not _is_heading_candidate("S~~~~~A tv 4~~~~~~~~~~~~~~~~~~~l", 18.0, True, 10.0)
     assert not _is_heading_candidate("A B .I*#", 18.0, True, 10.0)
     assert not _is_heading_candidate("Figure 1. Survival curve.", 12.0, True, 10.0)
+
+
+def test_grouped_excel_header_and_categorical_values(tmp_path: Path) -> None:
+    """Ingestor skips sparse multi-row group headers and captures distinct categorical values."""
+    paper_dir = tmp_path / "66_MultiHeader"
+    (paper_dir / "data").mkdir(parents=True)
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.title = "Cohorts"
+    ws.append(["Model A Metrics", None, None, "Model B Metrics", None, None])
+    ws.append(["patient_id", "group", "score", "pval", "adj_pval", "status"])
+    ws.append(["P1", "Case", 0.91, 0.001, 0.01, "Positive"])
+    ws.append(["P2", "Normal", 0.12, 0.45, 0.80, "Negative"])
+    wb.save(str(paper_dir / "data" / "multi.xlsx"))
+    wb.close()
+
+    ingested = ingest_paper_folder(paper_dir, tmp_path / "out")
+    sh = ingested.data_manifest[0].sheets[0]
+    assert sh.header_row_1based == 2
+    assert sh.columns == ["patient_id", "group", "score", "pval", "adj_pval", "status"]
+    assert sh.categorical_values["group"] == ["Case", "Normal"]
+    assert sh.categorical_values["status"] == ["Negative", "Positive"]

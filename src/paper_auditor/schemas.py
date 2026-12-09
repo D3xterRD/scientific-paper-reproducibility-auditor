@@ -70,8 +70,10 @@ class SheetSummary(BaseModel):
     sheet_name: str
     n_rows: int
     n_cols: int
+    header_row_1based: int = 1
     columns: list[str] = Field(default_factory=list)
     dtypes: dict[str, str] = Field(default_factory=dict)
+    categorical_values: dict[str, list[str]] = Field(default_factory=dict)
     row_range: str = "0..0"
     sample_rows: list[dict[str, Any]] = Field(default_factory=list)
 
@@ -83,6 +85,7 @@ class RObjectSummary(BaseModel):
     r_type: str
     shape_or_length: str
     columns: list[str] = Field(default_factory=list)
+    categorical_values: dict[str, list[str]] = Field(default_factory=dict)
     sample_preview: str = ""
 
 
