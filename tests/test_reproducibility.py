@@ -168,7 +168,9 @@ def test_reproducibility_agent_repair_and_three_states(tmp_path: Path) -> None:
                 "df = pd.read_csv(Path(os.environ['PAPER_DIR']) / 'data' / 'rates.csv')\n"
                 "pct = round(float(df.loc[0, 'cases'] / df.loc[0, 'total'] * 100.0), 1)\n"
                 "status = 'verified' if abs(pct - 6.8) <= 0.1 else 'contradicted'\n"
-                "res = {'1': {'status': status, 'recomputed': {'pct': pct}, 'reported': {'pct': 6.8}, "
+                "recomputed = {'pct': pct, 'cases': int(df.loc[0, 'cases']), 'total': int(df.loc[0, 'total'])}\n"
+                "res = {'1': {'status': status, 'recomputed': recomputed, "
+                "'reported': {'pct': 6.8, 'cases': 41, 'total': 605}, "
                 "'source_files': ['data/rates.csv'], 'notes': f'41/605 = {pct}%'}}\n"
                 "print('__AUDIT_JSON_START__')\n"
                 "print(json.dumps(res))\n"
@@ -509,3 +511,13 @@ def test_partial_aggregate_cannot_contradict_full_population_total() -> None:
         "total_items": 100, "positive": 30,
         "reported": {"total_items": 100, "positive": 40},
     }) == [True, False]
+
+def test_claim_value_coverage_blocks_partial_counts() -> None:
+    from paper_auditor.reproducibility_agent import _uncovered_claim_values
+
+    values = ["80,660", "48"]
+    assert _uncovered_claim_values(values, {"individuals": 48, "high": 24, "low": 24}) == ["80,660"]
+    assert not _uncovered_claim_values(values, {"individuals": 48, "total_cells": 80660})
+    assert not _uncovered_claim_values(["6.8%", "41", "605"], {"pct": 6.8, "cases": 41, "total": 605})
+    assert _uncovered_claim_values(["90%"], {"individuals": 90}) == ["90%"]
+    assert _uncovered_claim_values(["53-63%", "48"], {"individuals": 48}) == ["53-63%"]

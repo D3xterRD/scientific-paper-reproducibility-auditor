@@ -199,7 +199,9 @@ def _build_plan_prompt(ingested: IngestedPaper, claims_result: ClaimExtractionRe
         "numeric/boolean computed values in 'recomputed'.\n"
         "   - Use identical keys in reported and recomputed for every compared numeric metric. "
         "A claim about multiple metrics requires comparison of all of them, with the same cohort "
-        "and units. Do not compute with constants copied from text, read precomputed summary "
+        "and units. Include every quantity listed in reported_values as a compared metric, or "
+        "return cannot_be_assessed for the entire claim. Do not compute with constants copied "
+        "from text, read precomputed summary "
         "metrics as independent reproduction, or cite a file the check did not actually read. "
         "If only a published summary is available, leave the claim unassessed by this module. "
         "For aggregate totals, confirm complete coverage of mutually exclusive groups, subsets "
@@ -418,6 +420,30 @@ def _numeric_metrics(values: dict[str, Any]) -> dict[str, tuple[Decimal, bool]] 
     return metrics
 
 
+def _is_rate_metric(key: str) -> bool:
+    return bool(set(re.split(r"[_ -]+", key)) & {"pct", "percent", "percentage", "rate"})
+
+
+def _uncovered_claim_values(claim_values: list[str], reported: Any) -> list[str]:
+    """Require the sandbox to account for every extracted quantity in a compound claim."""
+    metrics = _numeric_metrics(reported) if isinstance(reported, dict) else None
+    available = {
+        (value, percent or _is_rate_metric(key))
+        for key, (value, percent) in (metrics or {}).items()
+    }
+    uncovered = []
+    for raw in claim_values:
+        if not re.search(r"[0-9]", raw):
+            continue
+        text = raw.strip()
+        if re.fullmatch(r"[+-]?[0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]+)?\s*%?", text):
+            text = text.replace(",", "")
+        parsed = _numeric_metrics({"quantity": text})
+        if not parsed or parsed["quantity"] not in available:
+            uncovered.append(raw)
+    return uncovered
+
+
 def _reported_numeric_comparisons(values: dict[str, Any]) -> list[bool]:
     reported = values.get("reported")
     if not isinstance(reported, dict):
@@ -436,7 +462,7 @@ def _reported_numeric_comparisons(values: dict[str, Any]) -> list[bool]:
 
     rate_keys = {
         key for key, (_, percent) in expected.items()
-        if percent or set(re.split(r"[_ -]+", key)) & {"pct", "percent", "percentage", "rate"}
+        if percent or _is_rate_metric(key)
     }
     matches = []
     for key, (target, expected_percent) in expected.items():
@@ -611,6 +637,9 @@ def _synthesize_assessments(
             valid_data_files = _valid_data_source_files(used_files, manifest_map)
             has_numeric = _has_numeric_computation(recomputed_dict)
             comparisons = _reported_numeric_comparisons(recomputed_dict)
+            uncovered = _uncovered_claim_values(
+                claim.reported_values, recomputed_dict.get("reported")
+            )
             citations = _resolve_source_file_citations(
                 ingested.paper_id, valid_data_files, manifest_map, claim
             )
@@ -628,6 +657,7 @@ def _synthesize_assessments(
                 and valid_data_files
                 and has_numeric
                 and comparisons
+                and not uncovered
                 and all(comparisons)
                 and gross_mismatch is None
             ):
@@ -656,6 +686,7 @@ def _synthesize_assessments(
                 and valid_data_files
                 and has_numeric
                 and comparisons
+                and not uncovered
                 and not all(comparisons)
             ):
                 coherent = _ensure_coherent_rationale("contradicted", notes, recomputed_dict)
@@ -685,6 +716,7 @@ def _synthesize_assessments(
                     not valid_data_files
                     or not has_numeric
                     or not comparisons
+                    or bool(uncovered)
                     or (raw_status == "verified") != all(comparisons)
                     or gross_mismatch is not None
                 )
@@ -693,6 +725,8 @@ def _synthesize_assessments(
                         "Rejected inconsistent 'verified' verdict where recomputed and reported "
                         f"values diverge sharply ({gross_mismatch})."
                     )
+                elif is_guardrail_reject and uncovered:
+                    reason = f"Verification did not cover the reported quantities: {', '.join(uncovered)}."
                 elif is_guardrail_reject:
                     reason = (
                         "Rejected ungrounded or non-computational verification check "
