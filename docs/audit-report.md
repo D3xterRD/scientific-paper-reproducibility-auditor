@@ -21,7 +21,7 @@
 
 ## Pruebas realizadas
 
-- 35 pruebas de regresión e integración local, Ruff y mypy. Las pruebas con Gemini simulado no requieren llamadas reales.
+- 36 pruebas de regresión e integración local, Ruff y mypy. Las pruebas con Gemini simulado no requieren llamadas reales.
 - 10.000 combinaciones numéricas con denominadores compatibles e incompatibles, métricas faltantes y alias ambiguos.
 - 4.001 respuestas del protocolo del sandbox, entre válidas, truncadas, repetidas, profundas y sobredimensionadas.
 - Ingesta sintética de 24 páginas, 200.000 filas CSV y 20.000 filas en cuatro hojas de Excel. Se comprobó que un libro corrupto quedara registrado como error sin detener la ingesta.
@@ -37,4 +37,10 @@ Las pruebas de carga sintéticas se pueden repetir con python scripts/stress_aud
 
 Los cinco dossiers y el resumen se generaron en 185,08 s. El costo estimado fue de USD 0,036257. El informe registró 7 Verified, 1 Contradicted y 39 Cannot be assessed. Las comparaciones entre cohortes distintas de Cohen y Parsons quedaron sin evaluar.
 
-En Mathys, el script sumó 70.346 a partir de seis grupos de una tabla resumida. La comparación con el total de 80.660 no estableció cobertura completa. El comparador actual deja sin evaluar las diferencias en totales de alcance. Al volver a evaluar la salida guardada del sandbox, el veredicto cambió a Cannot be assessed en la prueba de regresión. El informe original se conserva. Queda pendiente medir esta corrección con otra corrida completa de Docker.
+En Mathys, el script sumó 70.346 a partir de seis grupos de una tabla resumida. La comparación con el total de 80.660 no estableció cobertura completa. El comparador actual deja sin evaluar las diferencias en totales de alcance. Al volver a evaluar la salida guardada del sandbox, el veredicto cambió a Cannot be assessed en la prueba de regresión. El informe original se conserva. La corrida posterior dd08236d3725 terminó en 191,91 s con un costo estimado de USD 0,032401. No emitió contradicciones. Reveló una verificación parcial en Mathys al aprobar la afirmación compuesta a partir de los 48 participantes, con el total de transcriptomas sin calcular. El segundo arreglo exige cubrir cada cifra extraída. El reprocesamiento de las dos salidas reales de Mathys produjo Cannot be assessed en ambos casos.
+
+## Corrida Docker final
+
+La corrida **390e9c62dfba** generó y validó los cinco dossiers y el resumen. Tiempo total **290,95 s**. Costo estimado **USD 0,034943**. Se completaron las cinco verificaciones y sus controles sin insumos en Docker. El sistema emitió 4 Verified, 0 Contradicted y 52 Cannot be assessed.
+
+La afirmación compuesta de Mathys sobre 80.660 transcriptomas de 48 participantes quedó como Cannot be assessed. Las comprobaciones de Cohen sobre 805 casos y Parsons sobre 18 de 149 casos también quedaron sin evaluar. Se preservaron los archivos originales de las corridas.

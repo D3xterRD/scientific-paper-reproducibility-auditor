@@ -106,6 +106,30 @@ Docker run **35dcfea27f47** produced five dossiers and a collection summary in *
 
 The run reported 7 Verified, 1 Contradicted, and 39 Cannot be assessed. Cohen and Parsons no longer reported contradictions from the mismatched cohorts. In Mathys, the generated script summed six entries in a supplementary summary to 70,346 and compared them with the paper's total of 80,660 without establishing complete coverage.
 
-The current comparator treats a mismatch in a scope total as insufficient evidence for contradiction, even if a companion metric matches. Replaying the saved Mathys sandbox output through the current verdict code returned Cannot be assessed. The benchmark above used the preceding revision. A fresh Docker run is needed to measure the effect of this follow-up across all five papers.
+The current comparator treats a mismatch in a scope total as insufficient evidence for contradiction, even if a companion metric matches. Replaying the saved Mathys sandbox output through the current verdict code returned Cannot be assessed. The next Docker run, **dd08236d3725**, completed the collection in **191.91 s** at an estimated **USD 0.032401**. Google Gemini recorded 19 calls to gemini-3.5-flash-lite and 2 to gemini-3.1-flash-lite. It emitted 9 Verified, 0 Contradicted, and 43 Cannot be assessed. Four papers ran verification code and an empty-input control. The Parsons plan supplied no executable verification script. The Mathys claim of 80,660 transcriptomes from 48 people received Verified after checking only the participant count.
 
-The revision passed 35 tests, Ruff and mypy. The synthetic stress script uses no API key, competition dataset or Docker. Run it after installing the package with `python scripts/stress_audit.py`. See the [technical audit](docs/audit-report.md) for the workload and remaining limits.
+| Paper | Wall time | Estimated USD |
+| --- | ---: | ---: |
+| Meigs | 40.70 s | 0.006900 |
+| Cohen | 40.49 s | 0.004948 |
+| Strittmatter | 27.85 s | 0.004695 |
+| Parsons | 27.64 s | 0.005071 |
+| Mathys | 51.82 s | 0.010173 |
+
+The follow-up requires every extracted numerical quantity in a claim to be covered by the comparison. Replay of both original Mathys sandbox outputs under this revision returned Cannot be assessed for the compound claim. Replays evaluate the verdict logic with saved outputs. A fresh full collection run evaluates the prompts, models, Docker code execution, and verdict logic together.
+
+The revision passed 36 tests, Ruff and mypy. The synthetic stress script uses no API key, competition dataset or Docker. Run it after installing the package with `python scripts/stress_audit.py`. See the [technical audit](docs/audit-report.md) for the workload and remaining limits.
+
+## Final Docker run on the revised code
+
+Run **390e9c62dfba** completed the five-paper collection in **290.95 s** at an estimated **USD 0.034943**. Google Gemini recorded 18 calls to gemini-3.5-flash-lite and 4 to gemini-3.1-flash-lite. All five dossiers passed structure and citation validation, and Docker completed all five verification runs and empty-input controls.
+
+| Paper | Wall time | Estimated USD | Verified / Contradicted / Cannot be assessed |
+| --- | ---: | ---: | --- |
+| Meigs | 36.07 s | 0.006925 | 1 / 0 / 9 |
+| Cohen | 75.57 s | 0.006878 | 1 / 0 / 11 |
+| Strittmatter | 55.66 s | 0.004284 | 2 / 0 / 8 |
+| Parsons | 53.35 s | 0.006378 | 0 / 0 / 13 |
+| Mathys | 51.76 s | 0.009855 | 0 / 0 / 11 |
+
+The compound Mathys claim covering 80,660 transcriptomes and 48 participants was Cannot be assessed. Earlier runs had produced a false contradiction from a subtotal and a premature verification of the entire claim from the participant count. The revised pipeline rejects both cases. The Cohen 805-case comparison and Parsons 18-of-149 claim also remained unassessed. All generated outputs are preserved locally, along with the historical runs.
