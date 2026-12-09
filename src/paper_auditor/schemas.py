@@ -343,4 +343,6 @@ class RunReport(BaseModel):
     total_duration_seconds: float = 0.0
     total_estimated_cost_usd: float = 0.0
     paper_duration_seconds: dict[str, float] = Field(default_factory=dict)
+    paper_errors: dict[str, str] = Field(default_factory=dict)
+    collection_error: str | None = None
     records: list[ModelRunRecord] = Field(default_factory=list)

@@ -207,3 +207,16 @@ def test_excludes_post_publication_notices_from_evidence(tmp_path: Path) -> None
     assert result.primary_pdf == "original_article.pdf"
     assert all(chunk.source_file != "author_correction.pdf" for chunk in result.chunks)
     assert not result.data_manifest
+
+def test_ingest_keeps_ids_unique_for_similar_supplement_names(tmp_path: Path) -> None:
+    paper_dir = tmp_path / "study"
+    supplements = paper_dir / "supplements"
+    supplements.mkdir(parents=True)
+    _create_synthetic_pdf(paper_dir / "paper.pdf")
+    _create_synthetic_pdf(supplements / "dataset-a.pdf")
+    _create_synthetic_pdf(supplements / "dataset_a.pdf")
+    ingested = ingest_paper_folder(paper_dir, tmp_path / "output")
+
+    assert len({item.chunk_id for item in ingested.chunks}) == len(ingested.chunks)
+    assert len({item.image_path for item in ingested.figures}) == len(ingested.figures)
+    assert any(item.chunk_id.startswith("paper_pdf__") for item in ingested.chunks)

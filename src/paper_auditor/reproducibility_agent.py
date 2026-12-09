@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import ast
 import json
-import math
 import re
 import tempfile
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -393,30 +392,68 @@ def _has_gross_reported_mismatch(recomputed_dict: dict[str, Any]) -> str | None:
     return None
 
 
+_NUMBER = re.compile(r"([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)\s*(%)?")
+
+
+def _numeric_metrics(values: dict[str, Any]) -> dict[str, tuple[Decimal, bool]] | None:
+    metrics: dict[str, tuple[Decimal, bool]] = {}
+    for key, value in values.items():
+        text = str(value).strip() if type(value) in (str, int, float) else ""
+        match = _NUMBER.fullmatch(text) if len(text) <= 80 else None
+        name = _normalize_metric_key(key)
+        if match is None or not name or name in metrics:
+            return None
+        try:
+            number = Decimal(match[1])
+        except InvalidOperation:
+            return None
+        parts = number.as_tuple()
+        if len(parts.digits) > 24 or not -300 <= int(parts.exponent) <= 300:
+            return None
+        metrics[name] = (number, bool(match[2]))
+    return metrics
+
+
 def _reported_numeric_comparisons(values: dict[str, Any]) -> list[bool]:
     reported = values.get("reported")
     if not isinstance(reported, dict):
         return []
-    expected = {
-        _normalize_metric_key(key): value
-        for key, value in reported.items()
-        if type(value) in (int, float) and math.isfinite(value)
-    }
-    actual = {
-        _normalize_metric_key(key): value
-        for key, value in values.items()
-        if type(value) in (int, float) and math.isfinite(value)
-    }
-    if not expected or not expected.keys() <= actual.keys():
+    expected = _numeric_metrics(reported)
+    if not expected:
         return []
 
+    # Ignore optional diagnostic metrics. Reject aliases colliding with a compared metric.
+    actual = _numeric_metrics({
+        key: value for key, value in values.items()
+        if key != "reported" and _normalize_metric_key(key) in expected
+    })
+    if not actual or expected.keys() != actual.keys():
+        return []
+
+    rate_keys = {
+        key for key, (_, percent) in expected.items()
+        if percent or set(re.split(r"[_ -]+", key)) & {"pct", "percent", "percentage", "rate"}
+    }
     matches = []
-    for key, value in expected.items():
-        target = Decimal(str(value))
-        measured = Decimal(str(actual[key]))
-        # Whole numbers are exact when the calculation also returns an integer.
-        precision = min(0, int(target.normalize().as_tuple().exponent))
-        tolerance = Decimal(0) if type(actual[key]) is int else Decimal("0.5").scaleb(precision)
+    for key, (target, expected_percent) in expected.items():
+        measured, measured_percent = actual[key]
+        if measured_percent and not expected_percent and key not in rate_keys:
+            return []
+        scope_count = key == "n" or bool(
+            set(re.split(r"[_ -]+", key)) & {"total", "denominator", "cohort"}
+        )
+        if rate_keys and key not in rate_keys and scope_count and measured != target:
+            return []
+
+        # Preserve the precision of explicitly formatted values, such as 0.020.
+        precision = (
+            int(target.as_tuple().exponent)
+            if isinstance(reported.get(key), str)
+            else min(0, int(target.normalize().as_tuple().exponent))
+        )
+        tolerance = Decimal("0.5").scaleb(precision)
+        if key not in rate_keys and measured == measured.to_integral() and target == target.to_integral():
+            tolerance = Decimal(0)
         matches.append(abs(measured - target) <= tolerance)
     return matches
 
@@ -557,14 +594,13 @@ def _synthesize_assessments(
             raw_status = str(raw_res.get("status", "cannot_be_assessed")).lower()
             recomputed = raw_res.get("recomputed")
             recomputed_dict: dict[str, Any] = (
-                recomputed if isinstance(recomputed, dict) else {"value": recomputed}
+                dict(recomputed) if isinstance(recomputed, dict) else {"value": recomputed}
             )
             if "reported" in raw_res:
                 recomputed_dict["reported"] = raw_res["reported"]
             notes = str(raw_res.get("notes", "")).strip()
-            used_files = [
-                str(f) for f in raw_res.get("source_files", []) if isinstance(f, str)
-            ]
+            raw_files = raw_res.get("source_files")
+            used_files = [f for f in raw_files if isinstance(f, str)] if isinstance(raw_files, list) else []
             valid_data_files = _valid_data_source_files(used_files, manifest_map)
             has_numeric = _has_numeric_computation(recomputed_dict)
             comparisons = _reported_numeric_comparisons(recomputed_dict)
@@ -653,7 +689,7 @@ def _synthesize_assessments(
                 elif is_guardrail_reject:
                     reason = (
                         "Rejected ungrounded or non-computational verification check "
-                        "(missing data source, incomplete numeric comparison, or verdict disagrees with values)."
+                        "(missing data source, non-comparable cohort or metrics, or a verdict inconsistent with the values)."
                     )
                 elif script_exc:
                     reason = f"Verification script exception: {script_exc}"

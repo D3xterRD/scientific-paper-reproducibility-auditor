@@ -91,3 +91,21 @@ def test_llm_client_raises_when_all_models_fail() -> None:
 
     with pytest.raises(LLMQuotaOrTransportError, match="m1.*m2"):
         client.generate_text(stage="test", prompt="hello")
+
+def test_llm_client_retries_schema_invalid_output_and_accounts_for_cost() -> None:
+    settings = AuditorSettings(
+        GEMINI_API_KEY="test-key", GEMINI_FAST_MODEL="m1", GEMINI_FALLBACK_MODELS="m2"
+    )
+    tracker = TelemetryTracker()
+    client = GeminiClient(settings=settings, tracker=tracker)
+    usage = SimpleNamespace(prompt_token_count=20, candidates_token_count=10)
+    fake_models = _FakeModels({
+        "m1": SimpleNamespace(text='{"claim_count": "invalid"}', usage_metadata=usage),
+        "m2": SimpleNamespace(text='{"claim_count": 2, "label": "OK"}', usage_metadata=usage),
+    })
+    client._client = SimpleNamespace(models=fake_models)  # type: ignore[assignment]
+
+    parsed = client.generate_structured(stage="test", prompt="Sample", response_model=_SamplePayload)
+
+    assert parsed.claim_count == 2
+    assert [record.model for record in tracker.report.records] == ["m1", "m2"]

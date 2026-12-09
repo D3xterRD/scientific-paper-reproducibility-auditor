@@ -218,6 +218,26 @@ def test_validate_dossier_blocks_invalid_citations_and_missing_sections(tmp_path
     good_md = render_dossier_markdown(dossier)
     validate_dossier(dossier, good_md, ingested)
 
+    wrong_page = dossier.model_copy(deep=True)
+    wrong_page.evidence_check[0].citations[0].page = 2
+    with pytest.raises(DossierValidationError, match="citation coordinates"):
+        validate_dossier(wrong_page, render_dossier_markdown(wrong_page), ingested)
+
+    bare_file = dossier.model_copy(deep=True)
+    bare_file.evidence_check[0].citations[0].chunk_id = None
+    bare_file.evidence_check[0].citations[0].page = None
+    with pytest.raises(DossierValidationError, match="zero valid index citations"):
+        validate_dossier(bare_file, render_dossier_markdown(bare_file), ingested)
+
+    repeated = dossier.model_copy(deep=True)
+    repeated.evidence_check.append(repeated.evidence_check[0])
+    with pytest.raises(DossierValidationError, match="Duplicate"):
+        validate_dossier(repeated, render_dossier_markdown(repeated), ingested)
+
+    inline = good_md.replace("## 6. Questions", "prefix ## 6. Questions")
+    with pytest.raises(DossierValidationError, match="Missing mandatory section"):
+        validate_dossier(dossier, inline, ingested)
+
     broken_md = good_md.replace("## 6. Questions for the authors", "## Questions")
     with pytest.raises(DossierValidationError, match="Missing mandatory section"):
         validate_dossier(dossier, broken_md, ingested)
@@ -498,3 +518,41 @@ def test_reporting_gaps_semantic_dedupe_and_claim_grouping() -> None:
         ]
     )
     assert grouped == ["Claims 2-4: Raw cohort data missing."]
+
+def test_cli_ignores_collection_extras_and_rejects_output_inside_paper(tmp_path: Path) -> None:
+    from paper_auditor.cli import _resolve_paper_dirs, main
+
+    collection = tmp_path / "collection"
+    study = collection / "study"
+    study.mkdir(parents=True)
+    (study / "article.pdf").touch()
+    (collection / "output").mkdir()
+    (collection / "author_correction.pdf").touch()
+    assert _resolve_paper_dirs(collection) == [study]
+    assert main(["ingest", str(study), "--out", str(study / "generated")]) == 1
+    assert not (study / "generated").exists()
+    assert main(["ingest", str(study), "--out", str(collection)]) == 1
+    assert not (study / "ingested_paper.json").exists()
+
+def test_full_run_attempts_later_papers_and_reports_partial_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from paper_auditor import cli
+
+    target = tmp_path / "papers"
+    for name in ("a", "b"):
+        folder = target / name
+        folder.mkdir(parents=True)
+        (folder / "paper.pdf").touch()
+    attempted = []
+
+    def broken_ingest(path: Path, *_args, **_kwargs):
+        attempted.append(path.name)
+        raise OSError("Fixture read failed")
+
+    monkeypatch.setattr(cli, "ingest_paper_folder", broken_ingest)
+    out = tmp_path / "out"
+    assert cli.main(["run", str(target), "--out", str(out)]) == 1
+    assert attempted == ["a", "b"]
+    report = json.loads((out / "run_report.json").read_text(encoding="utf-8"))
+    assert set(report["paper_errors"]) == {"a", "b"}

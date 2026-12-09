@@ -4,19 +4,21 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, TypeVar
 
 from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from paper_auditor.config import AuditorSettings
 from paper_auditor.telemetry import TelemetryTracker
 
 _LOGGER = logging.getLogger(__name__)
 T = TypeVar("T", bound=BaseModel)
+Result = TypeVar("Result")
 
 
 class LLMQuotaOrTransportError(RuntimeError):
@@ -82,7 +84,8 @@ class GeminiClient:
         contents: list[Any],
         config: types.GenerateContentConfig,
         paper_id: str | None,
-    ) -> tuple[str, str]:
+        parse: Callable[[str], Result],
+    ) -> Result:
         client = self._get_client()
         errors: list[str] = []
 
@@ -111,7 +114,11 @@ class GeminiClient:
                 text = response.text or ""
                 if not text.strip():
                     raise RuntimeError(f"Empty response from model {model_name}")
-                return text, model_name
+                return parse(text)
+            except ValidationError as exc:
+                msg = f"{model_name}: response schema validation failed ({exc.error_count()} errors)"
+                _LOGGER.warning("Gemini returned an invalid response (%s).", msg)
+                errors.append(msg)
             except (genai_errors.APIError, RuntimeError, OSError, TimeoutError) as exc:
                 msg = f"{model_name}: {type(exc).__name__}: {str(exc)[:200]}"
                 _LOGGER.warning("Gemini call failed (%s); trying next fallback if available.", msg)
@@ -136,14 +143,14 @@ class GeminiClient:
             system_instruction=system_instruction,
             temperature=temperature,
         )
-        text, _ = self._invoke_with_fallback(
+        return self._invoke_with_fallback(
             stage=stage,
             preferred_model=preferred,
             contents=self._build_contents(prompt, images),
             config=config,
             paper_id=paper_id,
+            parse=str,
         )
-        return text
 
     def generate_structured(
         self,
@@ -165,11 +172,11 @@ class GeminiClient:
             response_mime_type="application/json",
             response_schema=response_model,
         )
-        raw_json, _ = self._invoke_with_fallback(
+        return self._invoke_with_fallback(
             stage=stage,
             preferred_model=preferred,
             contents=self._build_contents(prompt, images),
             config=config,
             paper_id=paper_id,
+            parse=response_model.model_validate_json,
         )
-        return response_model.model_validate_json(raw_json)

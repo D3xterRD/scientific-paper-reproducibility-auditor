@@ -356,8 +356,12 @@ def _rows_to_markdown(headers: list[str], rows: list[list[str]]) -> str:
 
 
 def _source_slug(source_file: str) -> str:
-    """Create a collision-free identifier prefix from a relative file path."""
-    return re.sub(r"[^a-zA-Z0-9]+", "_", source_file).strip("_") or "doc"
+    """Give each PDF a stable prefix, including files whose display names normalize alike."""
+    if source_file == "paper.pdf":
+        return "paper_pdf"
+    stem = re.sub(r"[^a-zA-Z0-9]+", "_", source_file).strip("_")[:48] or "doc"
+    digest = hashlib.sha256(source_file.encode("utf-8")).hexdigest()[:24]
+    return f"{stem}_{digest}"
 
 
 def _extract_tables_from_page(
@@ -1166,7 +1170,9 @@ def ingest_paper_folder(
         raise FileNotFoundError(f"Paper directory does not exist: {resolved_dir}")
 
     paper_id = resolved_dir.name
-    paper_out_dir = output_root.resolve() / paper_id
+    paper_out_dir = (output_root.resolve() / paper_id).resolve()
+    if paper_out_dir.is_relative_to(resolved_dir):
+        raise ValueError(f"Output directory overlaps input paper: {paper_out_dir}")
     figures_dir = paper_out_dir / "figures"
     paper_out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1194,6 +1200,8 @@ def ingest_paper_folder(
         chunks.extend(c_list)
         tables.extend(t_list)
         figures.extend(f_list)
+        if rep.parse_error:
+            warnings.append(f"Failed to parse primary PDF {primary_rel}: {rep.parse_error}")
         if rep.needs_ocr_pages:
             warnings.append(
                 f"{primary_rel} has low-text/scanned pages requiring visual inspection: {rep.needs_ocr_pages}"

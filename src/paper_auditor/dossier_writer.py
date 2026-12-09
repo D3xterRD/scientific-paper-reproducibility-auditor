@@ -370,16 +370,13 @@ def validate_dossier(
         if rendered_words > 150:
             errors.append(f"Rendered Summary exceeds 150 words ({rendered_words} words).")
 
-    # 2. All 7 mandatory sections present in exact order
-    last_pos = -1
+    # Match Markdown section headings as complete lines.
+    headings = re.findall(r"^## [^\n]+", markdown, flags=re.MULTILINE)
     for header in MANDATORY_SECTION_HEADERS:
-        pos = markdown.find(header)
-        if pos == -1:
+        if header not in headings:
             errors.append(f"Missing mandatory section header: {header}")
-        elif pos < last_pos:
-            errors.append(f"Section header out of order: {header}")
-        else:
-            last_pos = pos
+    if headings != list(MANDATORY_SECTION_HEADERS):
+        errors.append("Dossier sections must occur exactly once and in the required order.")
 
     # 3. Strictly separated Reporting gaps subsections
     if "### Documented problems" not in markdown or "### Missing information" not in markdown:
@@ -388,14 +385,29 @@ def validate_dossier(
     # 4. Every Main claim has an Evidence check entry
     claim_ids = {c.claim_id for c in dossier.main_claims}
     assessed_ids = {a.claim_id for a in dossier.evidence_check}
+    if len(claim_ids) != len(dossier.main_claims) or len(assessed_ids) != len(dossier.evidence_check):
+        errors.append("Duplicate claim or evidence IDs.")
+    if dossier.paper_id != ingested.paper_id:
+        errors.append("Dossier paper ID does not match the ingested paper.")
     if claim_ids != assessed_ids:
         errors.append(f"Evidence check mismatch vs Main claims: claims={claim_ids}, assessed={assessed_ids}")
 
     # 5. Valid index sets for Verified / Contradicted citation verification
-    valid_chunks = {c.chunk_id for c in ingested.chunks}
-    valid_tables = {t.table_id for t in ingested.tables}
-    valid_figures = {f.figure_id for f in ingested.figures}
-    valid_files: set[str] = {e.rel_path for e in ingested.data_manifest}
+    valid_chunks = {c.chunk_id: c for c in ingested.chunks}
+    valid_tables = {t.table_id: t for t in ingested.tables}
+    valid_figures = {f.figure_id: f for f in ingested.figures}
+    if any(
+        len(index) != len(items)
+        for index, items in (
+            (valid_chunks, ingested.chunks),
+            (valid_tables, ingested.tables),
+            (valid_figures, ingested.figures),
+        )
+    ):
+        errors.append("Duplicate citation IDs in the evidence index.")
+    manifest = {entry.rel_path: entry for entry in ingested.data_manifest}
+    page_counts = {report.source_file: report.page_count for report in ingested.pdf_reports}
+    valid_files = set(manifest)
     if ingested.primary_pdf:
         valid_files.add(ingested.primary_pdf)
     if ingested.readme_text is not None:
@@ -419,22 +431,44 @@ def validate_dossier(
                         f"Claim {assess.claim_id} cites non-existent file {cite.source_file!r}."
                     )
                     continue
-                if cite.chunk_id is not None and cite.chunk_id not in valid_chunks:
-                    errors.append(
-                        f"Claim {assess.claim_id} cites non-existent chunk_id {cite.chunk_id!r}."
-                    )
+                anchors = (
+                    ("chunk_id", cite.chunk_id, valid_chunks),
+                    ("table_id", cite.table_id, valid_tables),
+                    ("figure_id", cite.figure_id, valid_figures),
+                )
+                valid = True
+                for kind, identifier, index in anchors:
+                    if identifier is None:
+                        continue
+                    anchor = index.get(identifier)
+                    if anchor is None:
+                        errors.append(f"Claim {assess.claim_id} cites non-existent {kind} {identifier!r}.")
+                        valid = False
+                    elif anchor.source_file != cite.source_file or (
+                        cite.page is not None and cite.page != anchor.page
+                    ):
+                        errors.append(f"Claim {assess.claim_id} has inconsistent citation coordinates.")
+                        valid = False
+                chunk = valid_chunks.get(cite.chunk_id) if cite.chunk_id is not None else None
+                if chunk and (
+                    (cite.paragraph_index is not None and cite.paragraph_index != chunk.paragraph_index)
+                    or (cite.section is not None and cite.section != chunk.section)
+                ):
+                    errors.append(f"Claim {assess.claim_id} has inconsistent citation coordinates.")
+                    valid = False
+                if not valid:
                     continue
-                if cite.table_id is not None and cite.table_id not in valid_tables:
-                    errors.append(
-                        f"Claim {assess.claim_id} cites non-existent table_id {cite.table_id!r}."
-                    )
-                    continue
-                if cite.figure_id is not None and cite.figure_id not in valid_figures:
-                    errors.append(
-                        f"Claim {assess.claim_id} cites non-existent figure_id {cite.figure_id!r}."
-                    )
-                    continue
-                has_verified_anchor = True
+                indexed_id = any(identifier is not None for _, identifier, _ in anchors)
+                indexed_page = cite.page is not None and 1 <= cite.page <= page_counts.get(cite.source_file, 0)
+                if indexed_id or indexed_page:
+                    has_verified_anchor = True
+                elif cite.line_range and (entry := manifest.get(cite.source_file)) is not None:
+                    line_numbers = re.fullmatch(r"([0-9]{1,12})(?:\.\.([0-9]{1,12}))?", cite.line_range)
+                    if line_numbers and entry.line_count is not None:
+                        first = int(line_numbers[1])
+                        last = int(line_numbers[2] or line_numbers[1])
+                        if 1 <= first <= last <= entry.line_count:
+                            has_verified_anchor = True
 
             if not has_verified_anchor:
                 errors.append(

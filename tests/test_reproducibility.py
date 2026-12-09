@@ -438,3 +438,57 @@ def test_empty_input_control_flags_constant_results() -> None:
     with_data = {"1": copied, "2": {"status": "verified", "recomputed": {"n": 1005}}}
     without_data = {"1": copied, "2": {"status": "cannot_be_assessed"}}
     assert _unchanged_without_inputs(with_data, without_data) == {"1"}
+
+def test_comparisons_include_percent_strings_and_require_all_metrics() -> None:
+    assert _reported_numeric_comparisons({
+        "n": 153, "rate": 90.2, "reported": {"n": "153", "rate": "90%"}
+    }) == [True, True]
+    assert not _reported_numeric_comparisons({
+        "n": 153, "reported": {"n": 153, "rate": "90%"}
+    })
+    assert not _reported_numeric_comparisons({
+        "rate": 80, "recomputed_rate": 90, "reported": {"rate": "90%"}
+    })
+    assert not _reported_numeric_comparisons({
+        "n": 153, "rate": float("inf"), "reported": {"n": 153, "rate": "90%"}
+    })
+    assert not _reported_numeric_comparisons({
+        "n": 153, "p": 0.003, "reported": {"n": 153, "p": "<0.001"}
+    })
+
+
+def test_rate_with_different_cohort_is_not_comparable() -> None:
+    assert not _reported_numeric_comparisons({
+        "total": 90, "mutant": 11, "pct": 12,
+        "reported": {"total": 149, "mutant": 18, "pct": 12},
+    })
+    assert not _reported_numeric_comparisons({
+        "total_cancers": 1005, "percentage": 100.0,
+        "reported": {"total_cancers": 805, "percentage": "82%"},
+    })
+    assert _reported_numeric_comparisons({
+        "total": 149, "mutant": 16, "pct": 11,
+        "reported": {"total": 149, "mutant": 18, "pct": 12},
+    }) == [True, False, False]
+
+def test_sandbox_handles_ambiguous_and_invalid_results() -> None:
+    from paper_auditor.sandbox import extract_audit_json
+
+    def marked(payload: str) -> str:
+        return f"__AUDIT_JSON_START__\n{payload}\n__AUDIT_JSON_END__"
+
+    assert extract_audit_json(marked('{"1": {"n": 5}}')) == {"1": {"n": 5}}
+    assert extract_audit_json(marked('{"1": 1, "1": 2}')) == {}
+    assert extract_audit_json(marked('{"1": NaN}')) == {}
+    assert extract_audit_json(marked('{"1": 1e400}')) == {}
+    assert extract_audit_json(marked('{"1": ' + '[' * 1500 + '0' + ']' * 1500 + '}')) == {}
+    assert extract_audit_json(marked('{"1": 5}') + "\n" + marked('{"1": 6}')) == {}
+
+
+def test_reported_numeric_comparison_bounds_extreme_inputs() -> None:
+    assert not _reported_numeric_comparisons({
+        "n": 1, "reported": {"n": "1e" + "9" * 60}
+    })
+    assert not _reported_numeric_comparisons({
+        "n": 1, "reported": {"n": "9" * 60}
+    })
