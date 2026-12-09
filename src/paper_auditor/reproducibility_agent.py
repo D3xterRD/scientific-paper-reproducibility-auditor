@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ast
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -69,8 +71,13 @@ def _format_manifest_summary(ingested: IngestedPaper) -> str:
         for sh in entry.sheets:
             blocks.append(
                 f"  sheet={sh.sheet_name!r} n_rows={sh.n_rows} n_cols={sh.n_cols} "
-                f"row_range={sh.row_range} columns={sh.columns}"
+                f"header_row_1based={sh.header_row_1based} row_range={sh.row_range} "
+                f"columns={sh.columns}"
             )
+            if sh.categorical_values:
+                blocks.append(
+                    f"  categorical_values={json.dumps(sh.categorical_values, ensure_ascii=False)[:600]}"
+                )
             if sh.sample_rows:
                 blocks.append(f"  sample_rows={json.dumps(sh.sample_rows[:3], ensure_ascii=False)[:700]}")
         for robj in entry.r_objects:
@@ -78,6 +85,10 @@ def _format_manifest_summary(ingested: IngestedPaper) -> str:
                 f"  r_object={robj.name!r} type={robj.r_type} shape={robj.shape_or_length} "
                 f"columns={robj.columns[:20]}"
             )
+            if robj.categorical_values:
+                blocks.append(
+                    f"  categorical_values={json.dumps(robj.categorical_values, ensure_ascii=False)[:600]}"
+                )
             if robj.sample_preview:
                 blocks.append(f"  preview={robj.sample_preview[:500]}")
         if entry.line_range:
@@ -133,14 +144,27 @@ def _build_plan_prompt(ingested: IngestedPaper, claims_result: ClaimExtractionRe
         "3. Write ONE self-contained Python 3.11 script in verification_script that:\n"
         "   - Reads root = Path(os.environ['PAPER_DIR'])\n"
         "   - Uses only stdlib + numpy, pandas, scipy, statsmodels, openpyxl, xlrd, rdata\n"
-        "   - Note on Excel headers: if row_range starts at e.g. '4..190', the header row is "
-        "1-based row 3 (skiprows=2 in pandas, or inspect the header row dynamically). For .rda, "
-        "use rdata.read_rda(path).\n"
-        "   - Evaluates each verifiable claim_id in an isolated try/except block.\n"
+        "   - Note on Excel headers & trailing footnotes: use skiprows = header_row_1based - 1 "
+        "(from the manifest), and drop trailing footnote/blank rows using "
+        "dropna(subset=[measured_col]) or categorical_values filtering (e.g. excluding 'Normal' "
+        "controls or non-mutation rows such as Type != 'Mut' when checking point mutations). "
+        "For .rda files, rdata.read_rda(path) ALREADY returns pandas DataFrames — NEVER call "
+        "rdata.conversion.convert() on them.\n"
+        "   - NEVER use 'assert' statements! Always compare with explicit if/else and rounding "
+        "(e.g. round(val) or tolerance) so mismatches record status='contradicted' with actual "
+        "recomputed values rather than jumping to except.\n"
+        "   - Evaluates each verifiable claim_id in an isolated try/except block. Inside except "
+        "Exception as exc, ALWAYS set {'status': 'cannot_be_assessed', 'exception': "
+        "f'{type(exc).__name__}: {exc}', 'notes': str(exc)} — NEVER put 'verified' or "
+        "'contradicted' inside an except block.\n"
         "   - Uses rounding tolerance (e.g. half of last decimal digit, or 1e-2 for percentages).\n"
-        "   - NEVER sets source_files=['paper.pdf'] or hardcodes reported constants as recomputed.\n"
-        "   - Every verified/contradicted entry MUST cite >=1 real file in data/ or supplements/ "
-        "and include numeric/boolean computed values in 'recomputed'.\n"
+        "   - NEVER mark status='verified' when the recomputed value/count does NOT match the "
+        "claimed value (e.g., do not mark n=48 donor metadata as 'verified' for a claim about "
+        "n=484 bulk samples), NEVER hardcode constants instead of filtering the dataframe, and "
+        "NEVER set source_files=['paper.pdf'].\n"
+        "   - Every verified/contradicted entry MUST cite >=1 exact file path from the manifest "
+        "(e.g. 'data/file.xlsx', without appending sheet brackets to the path string) and include "
+        "numeric/boolean computed values in 'recomputed'.\n"
         "   - If required variables are absent inside the inspected file, sets status to "
         "'cannot_be_assessed'.\n"
         "   - Prints strictly:\n"
@@ -213,6 +237,25 @@ def _audit_author_scripts(
     return verified_or_failed, not_executed
 
 
+def _detect_cheat_except_handlers(script: str) -> bool:
+    """Detect forbidden 'verified'/'contradicted' assignments inside except blocks via AST."""
+    try:
+        tree = ast.parse(script)
+    except SyntaxError:
+        return False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ExceptHandler):
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Constant) and sub.value in {"verified", "contradicted"}:
+                    return True
+    return False
+
+
+def _normalize_manifest_path(raw_path: str) -> str:
+    """Strip optional sheet annotations like 'file.xlsx [Table S4]' before manifest lookup."""
+    return re.sub(r"\s*\[[^\]]*\]$", "", raw_path).strip().lstrip("/")
+
+
 def _resolve_source_file_citations(
     paper_id: str,
     source_files: list[str],
@@ -223,7 +266,7 @@ def _resolve_source_file_citations(
     combined = list(claim.citations)
     seen_files = {c.source_file for c in combined}
     for rel in source_files:
-        norm = rel.lstrip("/")
+        norm = _normalize_manifest_path(rel)
         entry = manifest_map.get(norm)
         if entry is not None and norm not in seen_files:
             seen_files.add(norm)
@@ -259,7 +302,7 @@ def _valid_data_source_files(
     """Return only paths that correspond to actual non-PDF files in data_manifest."""
     valid: list[str] = []
     for rel in source_files:
-        norm = rel.lstrip("/")
+        norm = _normalize_manifest_path(rel)
         entry = manifest_map.get(norm)
         if entry is not None and entry.file_type != "pdf":
             valid.append(norm)
@@ -345,13 +388,20 @@ def _synthesize_assessments(
                     )
                 )
             else:
-                if raw_status in {"verified", "contradicted"} and (not valid_data_files or not has_numeric):
+                script_exc = str(raw_res.get("exception", "")).strip()
+                is_guardrail_reject = raw_status in {"verified", "contradicted"} and (
+                    not valid_data_files or not has_numeric
+                )
+                if is_guardrail_reject:
                     reason = (
                         "Rejected ungrounded or non-computational verification check "
                         "(no data/supplement file computation present)."
                     )
+                elif script_exc:
+                    reason = f"Verification script exception: {script_exc}"
                 else:
                     reason = notes or "Insufficient data or missing traceable anchor to assess claim."
+
                 assessments.append(
                     EvidenceAssessment(
                         claim_id=claim.claim_id,
@@ -359,17 +409,28 @@ def _synthesize_assessments(
                         rationale=reason,
                         citations=citations,
                         recomputed_values=recomputed_dict,
-                        missing_evidence=reason,
+                        missing_evidence=None if (script_exc or is_guardrail_reject) else reason,
                     )
                 )
-                not_executed_checks.append(
-                    CheckEntry(
-                        target=f"Claim {claim.claim_id}",
-                        status="not_executed",
-                        details=reason,
-                        citations=citations,
+                if script_exc or is_guardrail_reject:
+                    failed_checks.append(
+                        CheckEntry(
+                            target=f"Claim {claim.claim_id}",
+                            status="failed",
+                            details=reason,
+                            stderr_excerpt=script_exc[:400] if script_exc else None,
+                            citations=citations,
+                        )
                     )
-                )
+                else:
+                    not_executed_checks.append(
+                        CheckEntry(
+                            target=f"Claim {claim.claim_id}",
+                            status="not_executed",
+                            details=reason,
+                            citations=citations,
+                        )
+                    )
             continue
 
         un_item = unassessable_map.get(claim.claim_id)
@@ -483,20 +544,35 @@ def audit_reproducibility(
     script = plan.verification_script.strip()
     sandbox_runs: list[SandboxExecutionResult] = []
     if script and plan.verifiable_claim_ids:
+        has_cheat_except = _detect_cheat_except_handlers(script)
         run1 = runner.run_python_code(script, paper_dir=paper_dir)
         sandbox_runs.append(run1)
 
-        needs_repair = (run1.exit_code != 0 or not run1.parsed_results) and not run1.timed_out
+        claim_exceptions = {
+            cid: val.get("exception")
+            for cid, val in run1.parsed_results.items()
+            if isinstance(val, dict) and val.get("exception")
+        }
+        needs_repair = (
+            run1.exit_code != 0
+            or not run1.parsed_results
+            or bool(claim_exceptions)
+            or has_cheat_except
+        ) and not run1.timed_out
         if needs_repair:
             repair_prompt = (
-                "Your verification script failed in the isolated sandbox.\n"
+                "Your verification script failed or violated sandbox rules.\n"
                 f"EXIT_CODE: {run1.exit_code}\n"
+                f"PER_CLAIM_EXCEPTIONS: {json.dumps(claim_exceptions, ensure_ascii=False)}\n"
+                f"CHEAT_EXCEPT_HANDLER_DETECTED: {has_cheat_except}\n"
                 f"STDERR:\n{run1.stderr[:2000]}\n"
                 f"STDOUT:\n{run1.stdout[:1000]}\n\n"
                 f"ORIGINAL SCRIPT:\n```python\n{script}\n```\n\n"
                 f"{_format_manifest_summary(ingested)[:6000]}\n\n"
-                "Fix the Python script so it cleanly handles column names, header offsets, "
-                "or formatting and prints __AUDIT_JSON_START__ / __AUDIT_JSON_END__."
+                "Fix the Python script cleanly: NEVER use assert, NEVER emit 'verified' or "
+                "'contradicted' inside an except block, do NOT call rdata.conversion.convert(), "
+                "use round() / tolerance where appropriate, filter trailing NaN footnote rows via "
+                "measured columns, and print __AUDIT_JSON_START__ / __AUDIT_JSON_END__."
             )
             repaired = llm_client.generate_structured(
                 stage="reproducibility_repair",
@@ -509,7 +585,15 @@ def audit_reproducibility(
             script = repaired.fixed_script.strip()
             if script:
                 run2 = runner.run_python_code(script, paper_dir=paper_dir)
+                if _detect_cheat_except_handlers(script):
+                    run2.parsed_results = {}
+                    run2.stderr = (
+                        run2.stderr + "\nRejected script: 'verified'/'contradicted' inside except."
+                    ).strip()
+                    run2.exit_code = 1
                 sandbox_runs.append(run2)
+        elif has_cheat_except:
+            run1.parsed_results = {}
 
     assessments, data_check = _synthesize_assessments(
         ingested=ingested,

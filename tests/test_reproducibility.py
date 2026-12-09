@@ -12,7 +12,11 @@ import pytest
 from paper_auditor.config import AuditorSettings
 from paper_auditor.ingestor import ingest_paper_folder
 from paper_auditor.llm_client import GeminiClient
-from paper_auditor.reproducibility_agent import audit_reproducibility
+from paper_auditor.reproducibility_agent import (
+    _detect_cheat_except_handlers,
+    _valid_data_source_files,
+    audit_reproducibility,
+)
 from paper_auditor.sandbox import SandboxRunner
 from paper_auditor.schemas import Citation, Claim, ClaimExtractionResult
 
@@ -255,3 +259,96 @@ def test_reproducibility_agent_rejects_rubber_stamp_checks(tmp_path: Path) -> No
     audit = audit_reproducibility(ingested, claims, client, out_dir)
     assert all(a.verdict == "Cannot be assessed" for a in audit.assessments)
     assert len(audit.data_and_code_check.verified) == 0
+
+
+def test_source_file_normalization_and_per_claim_exception_repair(tmp_path: Path) -> None:
+    """Sheet bracket suffixes normalize cleanly and per-claim exceptions trigger repair."""
+    paper_dir = tmp_path / "55_RepairExc"
+    (paper_dir / "data").mkdir(parents=True)
+    (paper_dir / "data" / "counts.csv").write_text("n\n10\n20\n", encoding="utf-8")
+    out_dir = tmp_path / "outputs"
+    ingested = ingest_paper_folder(paper_dir, out_dir)
+    manifest_map = {e.rel_path: e for e in ingested.data_manifest}
+
+    assert _valid_data_source_files(
+        ["data/counts.csv [Sheet1]", "paper.pdf"], manifest_map
+    ) == ["data/counts.csv"]
+
+    claims = ClaimExtractionResult(
+        paper_id="55_RepairExc",
+        summary_draft="Summary.",
+        claims=[
+            Claim(
+                claim_id=1,
+                claim_text="Total n was 30.",
+                claim_type="quantitative",
+                reported_values=["30"],
+                citations=[
+                    Citation(
+                        paper_id="55_RepairExc",
+                        source_file="paper.pdf",
+                        page=1,
+                        section="Results",
+                        quote="Total n was 30.",
+                    )
+                ],
+            )
+        ],
+    )
+
+    plan_with_claim_exc = json.dumps(
+        {
+            "verifiable_claim_ids": [1],
+            "unassessable_claims": [],
+            "verification_script": (
+                "import json\n"
+                "res = {'1': {'status': 'cannot_be_assessed', 'exception': \"KeyError: 'wrong_col'\", 'notes': 'wrong_col'}}\n"
+                "print('__AUDIT_JSON_START__')\n"
+                "print(json.dumps(res))\n"
+                "print('__AUDIT_JSON_END__')\n"
+            ),
+            "not_executed_artifacts": [],
+        }
+    )
+    repaired_script = json.dumps(
+        {
+            "fixed_script": (
+                "import json, os, pandas as pd\n"
+                "from pathlib import Path\n"
+                "df = pd.read_csv(Path(os.environ['PAPER_DIR']) / 'data' / 'counts.csv')\n"
+                "total = int(df['n'].sum())\n"
+                "res = {'1': {'status': 'verified', 'recomputed': {'total': total}, "
+                "'source_files': ['data/counts.csv [default]'], 'notes': 'sum=30'}}\n"
+                "print('__AUDIT_JSON_START__')\n"
+                "print(json.dumps(res))\n"
+                "print('__AUDIT_JSON_END__')\n"
+            ),
+            "notes": "Fixed column name.",
+        }
+    )
+
+    settings = AuditorSettings(GEMINI_API_KEY="dummy", SANDBOX_USE_DOCKER=False)
+    client = GeminiClient(settings=settings)
+    client._client = SimpleNamespace(models=_QueuedModels([plan_with_claim_exc, repaired_script]))  # type: ignore[assignment]
+
+    audit = audit_reproducibility(ingested, claims, client, out_dir)
+    assert len(audit.sandbox_runs) == 2
+    assert audit.assessments[0].verdict == "Verified"
+
+
+def test_ast_rejects_verified_inside_except_block() -> None:
+    """AST detector flags scripts that emit 'verified' inside an exception handler."""
+    cheat_code = (
+        "try:\n"
+        "    assert False\n"
+        "except Exception:\n"
+        "    res = {'1': {'status': 'verified'}}\n"
+    )
+    clean_code = (
+        "try:\n"
+        "    res = {'1': {'status': 'verified'}}\n"
+        "except Exception as exc:\n"
+        "    res = {'1': {'status': 'cannot_be_assessed', 'exception': str(exc)}}\n"
+    )
+    assert _detect_cheat_except_handlers(cheat_code)
+    assert not _detect_cheat_except_handlers(clean_code)
