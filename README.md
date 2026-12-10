@@ -217,3 +217,17 @@ assessed. The synthetic holdout `f629ef110021` completed three dossiers in
 contradicted and unassessable cases. The subsequent protocol guard was
 validated by replay. See the [audit report](docs/audit-report.md) for the
 observed distinction between numerical and methodological evidence.
+
+### External benchmark and recovery of direct calculations
+
+The extractor requests independently testable claims when published values
+need different evidence. The planner makes one targeted recovery attempt
+if its first response contains no script despite tabular inputs and a
+claim about a directly calculable statistic. In a compound claim, matching
+computations can be shown at exact data coordinates while the full claim
+remains unassessed. A literal script result cannot be accepted as a
+recomputation. An indexed PDF page also requires supporting text before
+the auditor will accept a quotation attributed to it.
+
+See [the real-paper benchmark](docs/real-paper-validation.md) for the
+three public datasets, independent computations and recorded run details.
