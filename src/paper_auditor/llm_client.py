@@ -89,7 +89,12 @@ class GeminiClient:
         client = self._get_client()
         errors: list[str] = []
 
-        for model_name in self._candidate_models(preferred_model):
+        candidates = self._candidate_models(preferred_model)
+        fallback_count = len(candidates)
+        for attempt, model_name in enumerate(candidates):
+            if attempt == fallback_count:
+                _LOGGER.info("Retrying transient Gemini failure after exhausting fallbacks.")
+                time.sleep(2.0)
             start = time.perf_counter()
             try:
                 response = client.models.generate_content(
@@ -119,7 +124,13 @@ class GeminiClient:
                 msg = f"{model_name}: response schema validation failed ({exc.error_count()} errors)"
                 _LOGGER.warning("Gemini returned an invalid response (%s).", msg)
                 errors.append(msg)
-            except (genai_errors.APIError, RuntimeError, OSError, TimeoutError) as exc:
+            except (genai_errors.APIError, RuntimeError, OSError) as exc:
+                if (
+                    len(candidates) == fallback_count
+                    and isinstance(exc, genai_errors.APIError)
+                    and exc.code in {502, 503, 504}
+                ):
+                    candidates.append(model_name)
                 msg = f"{model_name}: {type(exc).__name__}: {str(exc)[:200]}"
                 _LOGGER.warning("Gemini call failed (%s); trying next fallback if available.", msg)
                 errors.append(msg)

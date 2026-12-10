@@ -109,3 +109,38 @@ def test_llm_client_retries_schema_invalid_output_and_accounts_for_cost() -> Non
 
     assert parsed.claim_count == 2
     assert [record.model for record in tracker.report.records] == ["m1", "m2"]
+
+
+@pytest.mark.parametrize("recovery_succeeds", [True, False])
+def test_llm_client_retries_one_transient_failure_after_fallbacks(
+    monkeypatch: pytest.MonkeyPatch, recovery_succeeds: bool
+) -> None:
+    from google.genai.errors import ServerError
+
+    settings = AuditorSettings(
+        GEMINI_API_KEY="test-key", GEMINI_FAST_MODEL="m1", GEMINI_FALLBACK_MODELS="m2"
+    )
+    client = GeminiClient(settings=settings)
+    calls: list[str] = []
+    delays: list[float] = []
+    monkeypatch.setattr("paper_auditor.llm_client.time.sleep", delays.append)
+
+    def generate_content(*, model: str, **kwargs: Any) -> Any:
+        calls.append(model)
+        if len(calls) == 3 and recovery_succeeds:
+            return SimpleNamespace(text="recovered", usage_metadata=None)
+        raise ServerError(503 if model == "m1" else 504, {"error": {"message": "busy"}})
+
+    monkeypatch.setattr(
+        client, "_get_client", lambda: SimpleNamespace(
+            models=SimpleNamespace(generate_content=generate_content)
+        )
+    )
+
+    if recovery_succeeds:
+        assert client.generate_text(stage="test", prompt="hello") == "recovered"
+    else:
+        with pytest.raises(LLMQuotaOrTransportError):
+            client.generate_text(stage="test", prompt="hello")
+    assert calls == ["m1", "m2", "m1"]
+    assert delays == [2.0]
