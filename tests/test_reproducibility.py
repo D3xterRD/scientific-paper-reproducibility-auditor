@@ -17,14 +17,28 @@ from paper_auditor.reproducibility_agent import (
     _ensure_coherent_rationale,
     _extract_claim_exceptions,
     _has_gross_reported_mismatch,
+    _method_hazards,
     _reported_numeric_comparisons,
+    _resolve_source_file_citations,
+    _review_contradictions,
     _unchanged_without_inputs,
     _valid_data_source_files,
     _VerificationPlan,
     audit_reproducibility,
 )
 from paper_auditor.sandbox import SandboxRunner
-from paper_auditor.schemas import Citation, Claim, ClaimExtractionResult
+from paper_auditor.schemas import (
+    CheckEntry,
+    Citation,
+    Claim,
+    ClaimExtractionResult,
+    DataAndCodeCheck,
+    DataFileEntry,
+    DocumentChunk,
+    EvidenceAssessment,
+    IngestedPaper,
+    SheetSummary,
+)
 
 
 class _QueuedModels:
@@ -568,3 +582,104 @@ def test_explicit_quantities_in_claim_text_are_required() -> None:
     )
     assert _claim_quantities(claim) == ["0.52", "83", "30"]
     assert _uncovered_claim_values(_claim_quantities(claim), {"frequency": 0.52}) == ["83", "30"]
+
+
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [
+        ({"equivalent": True, "exact_quote": "sum of all four intervals"}, "Contradicted"),
+        ({"equivalent": False, "exact_quote": "sum of all four intervals"}, "Cannot be assessed"),
+        ({"equivalent": True, "exact_quote": "sum of the first three intervals"}, "Cannot be assessed"),
+        (None, "Cannot be assessed"),
+    ],
+)
+def test_method_review_requires_grounded_equivalence(
+    response: dict[str, Any] | None, expected: str
+) -> None:
+    chunk = DocumentChunk(
+        chunk_id="method", paper_id="solar", source_file="paper.pdf",
+        page=2, paragraph_index=1, section="Methods",
+        text="The yield is the sum of all four intervals measured in kWh.",
+    )
+    paper = IngestedPaper(paper_id="solar", paper_dir="unused", chunks=[chunk])
+    claim = Claim(claim_id=1, claim_text="Energy totaled 48 kWh.", claim_type="quantitative")
+    evaluation = EvidenceAssessment(
+        claim_id=1, verdict="Contradicted", rationale="Computed 42 kWh."
+    )
+    check = CheckEntry(target="Claim 1", status="failed", details="Computed 42 kWh.")
+    data_check = DataAndCodeCheck(failed=[check])
+    client = GeminiClient(AuditorSettings(GEMINI_API_KEY="test-key"))
+    if response is not None:
+        models = _QueuedModels([json.dumps({"checks": [{
+            **response,
+            "claim_id": 1,
+            "chunk_id": "method",
+            "reason": "Compare the published interval scope with the script.",
+        }]})])
+        client._client = SimpleNamespace(models=models)  # type: ignore[assignment]
+    else:
+        client = GeminiClient(AuditorSettings(GEMINI_API_KEY=""))
+
+    _review_contradictions(paper, [claim], [evaluation], data_check, "sum(intervals)", client)
+
+    assert evaluation.verdict == expected
+    assert data_check.failed[0].details == evaluation.rationale
+    if expected == "Contradicted":
+        assert evaluation.citations[0].chunk_id == "method"
+    else:
+        assert "equivalence" in evaluation.rationale
+        assert not evaluation.citations
+
+
+def test_method_hazards_detect_lossy_operations_without_flagging_literal_filters() -> None:
+    script = """
+controls = data[data["kind"].astype(str).str.strip() == "Control"]
+ages = controls["age"]
+largest = int(ages.max())
+same = data["r1"].astype(str).str.strip() == data["r2"].astype(str).str.strip()
+score = same.sum()
+result = {"recomputed": {
+    "max_age": largest,
+    "agreement_count": score,
+    "control_count": len(controls),
+    "sum": sum(ages),
+}}
+"""
+    assert _method_hazards(script) == {
+        "max_age": "The script truncates a measured minimum or maximum.",
+        "agreement_count": "The script tests equality after converting observations to text.",
+    }
+
+
+@pytest.mark.parametrize(("rows", "expected"), [
+    ([1, 2, 3], (1, 3)),
+    ([1, 3], (1, 3)),
+    ([1, 3, 4], None),
+    ([1, 2, 3, 4], None),
+    ([True, 3], None),
+])
+def test_source_locations_keep_exact_contiguous_rows(
+    rows: list[int], expected: tuple[int, int] | None
+) -> None:
+    path = "data/readings.csv"
+    entry = DataFileEntry(
+        file_id="readings", rel_path=path, directory_role="data", file_type="csv",
+        size_bytes=10, sha256="unused",
+        sheets=[SheetSummary(
+            sheet_name="default", n_rows=3, n_cols=1, columns=["reading"], data_row_count=3,
+        )],
+    )
+    citations = _resolve_source_file_citations("paper", [path], {path: entry}, [{
+        "source_file": path, "sheet": "default", "data_rows": rows, "columns": ["reading"],
+    }])
+    assert (citations[0].data_rows if citations else None) == expected
+
+
+def test_physical_quantity_is_not_a_population_total() -> None:
+    from paper_auditor.reproducibility_agent import _uncovered_claim_values
+
+    assert not _uncovered_claim_values(["48 kWh", "4 intervals"], {"energy": 48, "count": 4})
+    assert _uncovered_claim_values(["90 percent"], {"individuals": 90}) == ["90 percent"]
+    assert _reported_numeric_comparisons({
+        "total_energy_kwh": 42, "reported": {"total_energy_kwh": 48},
+    }) == [False]

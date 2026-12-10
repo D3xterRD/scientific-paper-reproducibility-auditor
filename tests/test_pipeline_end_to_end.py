@@ -459,6 +459,13 @@ def test_cli_run_end_to_end_pipeline(monkeypatch: pytest.MonkeyPatch, tmp_path: 
             dossier_resp,
             paper2_claims,
             repro_plan_2,
+            json.dumps({"checks": [{
+                "claim_id": 1,
+                "equivalent": True,
+                "chunk_id": "paper_pdf__p001__b002",
+                "exact_quote": "sum 40",
+                "reason": "The code sums the same two rows specified in the paper.",
+            }]}),
             fig_audit,
             dossier_resp,
             collection_resp,
