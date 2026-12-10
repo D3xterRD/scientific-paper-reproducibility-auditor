@@ -732,6 +732,29 @@ def _valid_data_source_files(
     return valid
 
 
+def _unlocated_comparisons(
+    paper_id: str,
+    parsed_results: dict[str, Any],
+    manifest_map: dict[str, DataFileEntry],
+) -> list[str]:
+    """Identify plausible calculations whose provenance needs repair."""
+    unlocated = []
+    for claim_id, result in parsed_results.items():
+        if not isinstance(result, dict) or result.get("status") not in {"verified", "contradicted"}:
+            continue
+        raw_files = result.get("source_files")
+        if not isinstance(raw_files, list):
+            continue
+        files = _valid_data_source_files([path for path in raw_files if isinstance(path, str)], manifest_map)
+        recomputed = result.get("recomputed")
+        if not files or not isinstance(recomputed, dict) or not _has_numeric_computation(recomputed):
+            continue
+        locations = _resolve_source_file_citations(paper_id, files, manifest_map, result.get("source_locations"))
+        if result.get("evidence_basis") != "recomputed" or {cite.source_file for cite in locations} != set(files):
+            unlocated.append(claim_id)
+    return unlocated
+
+
 def _synthesize_assessments(
     *,
     ingested: IngestedPaper,
@@ -1314,11 +1337,13 @@ def audit_reproducibility(
 
         claim_exceptions = _extract_claim_exceptions(plan, run1.parsed_results)
         gross_mismatches = _find_gross_mismatches(run1.parsed_results)
+        unlocated = _unlocated_comparisons(ingested.paper_id, run1.parsed_results, manifest_map)
         needs_repair = (
             run1.exit_code != 0
             or not run1.parsed_results
             or bool(claim_exceptions)
             or bool(gross_mismatches)
+            or bool(unlocated)
             or has_cheat_except
         ) and not run1.timed_out and run1.exit_code != 125
         if needs_repair:
@@ -1327,6 +1352,7 @@ def audit_reproducibility(
                 f"EXIT_CODE: {run1.exit_code}\n"
                 f"CLAIMS_WITH_EXCEPTIONS: {sorted(claim_exceptions)}\n"
                 f"GROSS_VERIFIED_MISMATCHES: {json.dumps(gross_mismatches, ensure_ascii=False)}\n"
+                f"CLAIM_IDS_MISSING_VALID_SOURCE_LOCATIONS: {json.dumps(unlocated)}\n"
                 f"CHEAT_EXCEPT_HANDLER_DETECTED: {has_cheat_except}\n"
                 "Use only stdlib, numpy, pandas, scipy, statsmodels, openpyxl, xlrd and rdata. "
                 "Put imports for a single calculation inside that claim's try block. "
@@ -1334,7 +1360,11 @@ def audit_reproducibility(
                 "locally and is not included in the repair request.\n"
                 f"ORIGINAL SCRIPT:\n```python\n{script}\n```\n\n"
                 f"{_format_manifest_summary(ingested)[:16000]}\n\n"
-                "Preserve exact source_locations and evidence_basis on every decisive result. "
+                "For each listed claim with missing locations, add source_locations derived from "
+                "the exact rows and columns the script actually reads. If provenance cannot be "
+                "established, emit cannot_be_assessed. Use evidence_basis='recomputed' verbatim "
+                "for results obtained by a genuine computation. Preserve exact source_locations "
+                "and evidence_basis on other decisive results. "
                 "Use 1-based data_rows excluding headers and the exact sheet and columns. "
                 "Fix the Python script cleanly: ALWAYS pass skiprows = header_row_1based - 1 when "
                 "header_row_1based > 1, NEVER use assert, NEVER hardcode 'status': 'verified' "
@@ -1345,16 +1375,21 @@ def audit_reproducibility(
                 "columns), build notes inside the if/else result branch, and print "
                 "__AUDIT_JSON_START__ / __AUDIT_JSON_END__."
             )
-            repaired = llm_client.generate_structured(
-                stage="reproducibility_repair",
-                prompt=repair_prompt,
-                response_model=_ScriptRepair,
-                system_instruction="Fix the Python verification script without fabricating data.",
-                model=llm_client.settings.gemini_reasoning_model,
-                paper_id=ingested.paper_id,
-            )
-            script = repaired.fixed_script.strip()
-            if script:
+            fixed_script = ""
+            try:
+                repaired = llm_client.generate_structured(
+                    stage="reproducibility_repair",
+                    prompt=repair_prompt,
+                    response_model=_ScriptRepair,
+                    system_instruction="Fix the Python verification script without fabricating data.",
+                    model=llm_client.settings.gemini_reasoning_model,
+                    paper_id=ingested.paper_id,
+                )
+                fixed_script = repaired.fixed_script.strip()
+            except LLMQuotaOrTransportError:
+                _LOGGER.warning("Verification repair unavailable for %s", ingested.paper_id)
+            if fixed_script:
+                script = fixed_script
                 run2 = runner.run_python_code(script, paper_dir=paper_dir)
                 if _detect_cheat_except_handlers(script):
                     run2.parsed_results = {}
@@ -1363,6 +1398,8 @@ def audit_reproducibility(
                     ).strip()
                     run2.exit_code = 1
                 sandbox_runs.append(run2)
+            elif has_cheat_except:
+                run1.parsed_results = {}
         elif has_cheat_except:
             run1.parsed_results = {}
 

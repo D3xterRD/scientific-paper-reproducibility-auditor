@@ -730,3 +730,33 @@ def test_optional_dependency_failure_does_not_block_other_claims() -> None:
     assert isinstance(tree.body[1], ast.Try)
     assert isinstance(tree.body[2], ast.Assign)
     assert _isolate_unavailable_optional_import(script, "some other error") == script
+
+
+def test_row_location_recovery_targets_decisive_output_only() -> None:
+    from paper_auditor.reproducibility_agent import _unlocated_comparisons
+
+    path = "data/readings.csv"
+    indexed = DataFileEntry(
+        file_id="meter", rel_path=path, directory_role="data", file_type="csv",
+        size_bytes=100, sha256="unused",
+        sheets=[SheetSummary(
+            sheet_name="default", n_rows=5, n_cols=1, columns=["reading"], data_row_count=5,
+        )],
+    )
+    observation = {
+        "status": "verified",
+        "source_files": [path],
+        "recomputed": {"rows": 5},
+        "evidence_basis": "recomputed",
+    }
+    with_location = {
+        **observation,
+        "source_locations": [{
+            "source_file": path, "sheet": "default", "data_rows": [1, 5], "columns": ["reading"],
+        }],
+    }
+    assert _unlocated_comparisons("paper", {
+        "1": observation,
+        "2": with_location,
+        "3": {**observation, "status": "cannot_be_assessed"},
+    }, {path: indexed}) == ["1"]
