@@ -129,3 +129,13 @@ included live method review. These are synthetic tests with known answers.
   guard was added, replay classified the two claims involving the observation
   schedule as Cannot be assessed and preserved Verified for the bird total.
   This adjustment was checked by replay against the saved Docker data.
+
+### Real-paper coverage
+
+The expanded collection verified the energy boxplot median and whiskers
+and both bicycle time-series row counts in Docker run `4c5e2feffd81`.
+It also exposed a literal result in the older penguins run and an
+optional-library import failure in the new one. The new guards reject the
+literal result, require independent support for citations, and recover
+unrelated calculations after an unavailable optional import.
+See [the benchmark report](real-paper-validation.md).

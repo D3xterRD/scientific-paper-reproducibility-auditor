@@ -465,7 +465,12 @@ def validate_dossier(
                         quoted_sources.append("\n".join([table.caption or "", table.markdown]))
                     if cite.figure_id and (figure := valid_figures.get(cite.figure_id)):
                         quoted_sources.append(figure.caption or "")
-                    if quoted_sources and not any(
+                    if not quoted_sources and cite.page is not None:
+                        quoted_sources.extend(
+                            item.text for item in ingested.chunks
+                            if item.source_file == cite.source_file and item.page == cite.page
+                        )
+                    if not any(
                         quote_is_grounded(cite.quote, source) for source in quoted_sources
                     ):
                         errors.append(f"Claim {assess.claim_id} quote does not appear at its cited source.")
@@ -581,9 +586,13 @@ def write_dossier(
         summary_text = re.sub(r"\s+", " ", shortened.summary).strip()
 
     doc_problems = _dedupe_semantic(
-        list(fig_audit.documented_problems)
-        + list(narrative.documented_problems)
-        + [f"{c.target}: {c.details}" for c in data_check.failed]
+        [
+            f"Potential visual issue: {f.description} "
+            f"({' | '.join(_format_citation(cite) for cite in f.citations)})"
+            for f in fig_audit.findings
+            if f.citations and f.kind in {"contradiction", "reporting_issue"}
+        ]
+        + [f"{c.target}: {c.details}" for c in data_check.failed if c.citations]
     )
     missing_info = _dedupe_semantic(
         list(fig_audit.missing_information)

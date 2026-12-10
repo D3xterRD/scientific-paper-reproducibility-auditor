@@ -683,3 +683,80 @@ def test_physical_quantity_is_not_a_population_total() -> None:
     assert _reported_numeric_comparisons({
         "total_energy_kwh": 42, "reported": {"total_energy_kwh": 48},
     }) == [False]
+
+
+def test_literal_recomputation_detected_even_after_opening_data() -> None:
+    from paper_auditor.reproducibility_agent import _literal_result_dicts
+
+    script = """
+df = read_csv(path)
+fake = {"missing": 19, "total": 2752}
+results = {"1": {"recomputed": fake}, "2": {"recomputed": {"rows": len(df)}}}
+"""
+    assert _literal_result_dicts(script) == [{"missing": 19, "total": 2752}]
+
+
+def test_empty_plan_recovery_targets_observable_statistics() -> None:
+    from paper_auditor.reproducibility_agent import _coverage_retry_claims
+
+    source = DataFileEntry(
+        file_id="meter", rel_path="data/readings.csv", directory_role="data",
+        file_type="csv", size_bytes=200, sha256="unused",
+        sheets=[SheetSummary(
+            sheet_name="default", n_rows=5, n_cols=2, columns=["input", "output"], data_row_count=5,
+        )],
+    )
+    claims = [
+        Claim(claim_id=1, claim_text="The correlation between input and output was 0.19.",
+              reported_values=["0.19"], claim_type="statistical"),
+        Claim(claim_id=2, claim_text="The trained model had AUC of 0.97.",
+              reported_values=["0.97"], claim_type="statistical"),
+    ]
+    assert _coverage_retry_claims(claims, [source]) == claims[:1]
+    assert _coverage_retry_claims(claims, []) == []
+
+
+def test_optional_dependency_failure_does_not_block_other_claims() -> None:
+    import ast
+
+    from paper_auditor.reproducibility_agent import _isolate_unavailable_optional_import
+
+    script = "import json\nfrom sklearn.cluster import KMeans\nresult = {'count': 344}"
+    recovered = _isolate_unavailable_optional_import(
+        script, "ModuleNotFoundError: No module named 'sklearn'\n"
+    )
+    tree = ast.parse(recovered)
+    assert isinstance(tree.body[0], ast.Import)
+    assert isinstance(tree.body[1], ast.Try)
+    assert isinstance(tree.body[2], ast.Assign)
+    assert _isolate_unavailable_optional_import(script, "some other error") == script
+
+
+def test_row_location_recovery_targets_decisive_output_only() -> None:
+    from paper_auditor.reproducibility_agent import _unlocated_comparisons
+
+    path = "data/readings.csv"
+    indexed = DataFileEntry(
+        file_id="meter", rel_path=path, directory_role="data", file_type="csv",
+        size_bytes=100, sha256="unused",
+        sheets=[SheetSummary(
+            sheet_name="default", n_rows=5, n_cols=1, columns=["reading"], data_row_count=5,
+        )],
+    )
+    observation = {
+        "status": "verified",
+        "source_files": [path],
+        "recomputed": {"rows": 5},
+        "evidence_basis": "recomputed",
+    }
+    with_location = {
+        **observation,
+        "source_locations": [{
+            "source_file": path, "sheet": "default", "data_rows": [1, 5], "columns": ["reading"],
+        }],
+    }
+    assert _unlocated_comparisons("paper", {
+        "1": observation,
+        "2": with_location,
+        "3": {**observation, "status": "cannot_be_assessed"},
+    }, {path: indexed}) == ["1"]

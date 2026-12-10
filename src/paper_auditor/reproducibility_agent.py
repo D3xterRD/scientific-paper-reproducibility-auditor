@@ -220,6 +220,69 @@ def _build_plan_prompt(ingested: IngestedPaper, claims_result: ClaimExtractionRe
     )
 
 
+def _coverage_retry_claims(claims: list[Claim], entries: list[DataFileEntry]) -> list[Claim]:
+    if not any(
+        entry.file_type in {"csv", "tsv", "xlsx", "xls"}
+        and any(sheet.data_row_count > 1 and sheet.columns for sheet in entry.sheets)
+        for entry in entries
+    ):
+        return []
+    direct_statistic = re.compile(
+        r"\b(?:correlation (?:between|of)|median|quantile|interquartile range|time span|"
+        r"sampling interval|hours and \d+ days)\b",
+        re.IGNORECASE,
+    )
+    model_metric = re.compile(
+        r"\b(?:trained|classifier|validation|AUC|RMSE|prediction|predictions)\b",
+        re.IGNORECASE,
+    )
+    return [
+        claim for claim in claims
+        if claim.claim_type in {"quantitative", "statistical"}
+        and _claim_quantities(claim)
+        and direct_statistic.search(claim.claim_text)
+        and not model_metric.search(claim.claim_text)
+    ][:6]
+
+
+def _isolate_unavailable_optional_import(script: str, stderr: str) -> str:
+    """Keep unrelated checks runnable if an optional analysis library is absent."""
+    match = re.search(
+        r"^ModuleNotFoundError: No module named '(sklearn|xgboost|lightgbm|catboost)'\s*$",
+        stderr,
+        re.MULTILINE,
+    )
+    if not match:
+        return script
+    try:
+        tree = ast.parse(script)
+    except SyntaxError:
+        return script
+    package = match[1]
+    isolates = []
+    for node in tree.body:
+        if (
+            isinstance(node, ast.ImportFrom) and node.level == 0
+            and (node.module or "").split(".")[0] == package
+        ) or (
+            isinstance(node, ast.Import)
+            and all(alias.name.split(".")[0] == package for alias in node.names)
+        ):
+            isolates.append(node)
+    if not isolates:
+        return script
+    for node in isolates:
+        index = tree.body.index(node)
+        tree.body[index] = ast.Try(
+            body=[node],
+            handlers=[ast.ExceptHandler(type=ast.Name(id="ModuleNotFoundError", ctx=ast.Load()),
+                                        body=[ast.Pass()])],
+            orelse=[],
+            finalbody=[],
+        )
+    return ast.unparse(tree)
+
+
 def _audit_author_scripts(
     ingested: IngestedPaper,
     sandbox: SandboxRunner,
@@ -669,6 +732,29 @@ def _valid_data_source_files(
     return valid
 
 
+def _unlocated_comparisons(
+    paper_id: str,
+    parsed_results: dict[str, Any],
+    manifest_map: dict[str, DataFileEntry],
+) -> list[str]:
+    """Identify plausible calculations whose provenance needs repair."""
+    unlocated = []
+    for claim_id, result in parsed_results.items():
+        if not isinstance(result, dict) or result.get("status") not in {"verified", "contradicted"}:
+            continue
+        raw_files = result.get("source_files")
+        if not isinstance(raw_files, list):
+            continue
+        files = _valid_data_source_files([path for path in raw_files if isinstance(path, str)], manifest_map)
+        recomputed = result.get("recomputed")
+        if not files or not isinstance(recomputed, dict) or not _has_numeric_computation(recomputed):
+            continue
+        locations = _resolve_source_file_citations(paper_id, files, manifest_map, result.get("source_locations"))
+        if result.get("evidence_basis") != "recomputed" or {cite.source_file for cite in locations} != set(files):
+            unlocated.append(claim_id)
+    return unlocated
+
+
 def _synthesize_assessments(
     *,
     ingested: IngestedPaper,
@@ -676,11 +762,13 @@ def _synthesize_assessments(
     plan: _VerificationPlan,
     sandbox_runs: list[SandboxExecutionResult],
     manifest_map: dict[str, DataFileEntry],
+    script: str = "",
 ) -> tuple[list[EvidenceAssessment], DataAndCodeCheck]:
     """Convert sandbox outputs and plan gaps into deterministic verdicts and 3-state checks."""
     latest_run = sandbox_runs[-1] if sandbox_runs else None
     parsed = latest_run.parsed_results if latest_run and latest_run.exit_code == 0 else {}
     unassessable_map = {item.claim_id: item for item in plan.unassessable_claims}
+    literal_results = _literal_result_dicts(script)
 
     assessments: list[EvidenceAssessment] = []
     verified_checks: list[CheckEntry] = []
@@ -713,8 +801,10 @@ def _synthesize_assessments(
             precise = bool(valid_data_files) and set(valid_data_files) == {
                 cite.source_file for cite in data_citations
             }
+            literal_result = any(recomputed == literal for literal in literal_results)
             independent = (
                 raw_res.get("evidence_basis") == "recomputed"
+                and not literal_result
                 and not _copies_indexed_result(recomputed_dict, data_citations, manifest_map)
             )
             claim_anchored = bool(claim.citations)
@@ -817,10 +907,17 @@ def _synthesize_assessments(
                     )
                 elif is_guardrail_reject and not precise:
                     reason = "The data source has no verified sheet, data rows and columns, or R object location."
+                elif is_guardrail_reject and literal_result:
+                    reason = "The script emitted literal values instead of recomputing this claim."
                 elif is_guardrail_reject and not independent:
                     reason = "The evidence supports table consistency only, without an independent recomputation."
                 elif is_guardrail_reject and uncovered:
                     reason = f"Verification did not cover the reported quantities: {', '.join(uncovered)}."
+                    if precise and independent and comparisons and all(comparisons):
+                        reason += (
+                            " The compared components matched at the cited data locations. "
+                            "The remaining quantities prevent a verdict on the full claim."
+                        )
                 elif raw_status == "verified" and protocol_detail:
                     reason = "The numerical result does not establish the stated protocol details."
                 elif is_guardrail_reject:
@@ -959,6 +1056,37 @@ class _MethodReviewItem(BaseModel):
 
 class _MethodReview(BaseModel):
     checks: list[_MethodReviewItem]
+
+
+def _literal_result_dicts(script: str) -> list[dict[str, Any]]:
+    """Find literal dictionaries passed as purported recomputations."""
+    try:
+        tree = ast.parse(script)
+    except SyntaxError:
+        return []
+    bindings: dict[str, list[ast.Dict]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Dict):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    bindings.setdefault(target.id, []).append(node.value)
+    literals: list[dict[str, Any]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Dict):
+            continue
+        for field, value in zip(node.keys, node.values, strict=True):
+            if not isinstance(field, ast.Constant) or field.value != "recomputed":
+                continue
+            expressions = bindings.get(value.id, []) if isinstance(value, ast.Name) else [value]
+            for expr in expressions:
+                if not isinstance(expr, ast.Dict) or not expr.keys:
+                    continue
+                if all(
+                    isinstance(key, ast.Constant) and isinstance(key.value, str)
+                    for key in expr.keys
+                ) and all(isinstance(term, ast.Constant) for term in expr.values):
+                    literals.append(ast.literal_eval(expr))
+    return literals
 
 
 def _method_hazards(script: str) -> dict[str, str]:
@@ -1166,19 +1294,56 @@ def audit_reproducibility(
     )
 
     script = plan.verification_script.strip()
+    if not script and (retry_claims := _coverage_retry_claims(claims_result.claims, ingested.data_manifest)):
+        cited_ids = {cite.chunk_id for claim in retry_claims for cite in claim.citations}
+        excerpts = {chunk.chunk_id: chunk.text[:1200] for chunk in ingested.chunks if chunk.chunk_id in cited_ids}
+        try:
+            recovered = llm_client.generate_structured(
+                stage="reproducibility_coverage_retry",
+                prompt=(
+                    "A first pass returned no script. Focus only on the listed claims, which "
+                    "may be calculable directly from the indexed tables without training models. "
+                    "Match variables, units, scope and the reported method. For correlation, "
+                    "use the method supported by the paper and report the number of eligible pairs. "
+                    "Use the source text where needed. Leave unsupported methods unassessed. "
+                    "Emit exact source locations and never use literals as recomputed values.\n\n"
+                    f"INDEXED CLAIM EXCERPTS: {json.dumps(excerpts, ensure_ascii=False)}\n\n"
+                    + _build_plan_prompt(ingested, claims_result.model_copy(update={"claims": retry_claims}))
+                ),
+                response_model=_VerificationPlan,
+                system_instruction="Recover traceable, independently calculable results.",
+                model=llm_client.settings.gemini_reasoning_model,
+                paper_id=ingested.paper_id,
+            )
+        except LLMQuotaOrTransportError:
+            _LOGGER.warning("Coverage retry unavailable for %s", ingested.paper_id)
+        else:
+            if recovered.verification_script.strip():
+                retained = {item.claim_id: item for item in plan.unassessable_claims}
+                retained.update((item.claim_id, item) for item in recovered.unassessable_claims)
+                plan = recovered.model_copy(update={"unassessable_claims": list(retained.values())})
+                script = plan.verification_script.strip()
     sandbox_runs: list[SandboxExecutionResult] = []
     if script:
         has_cheat_except = _detect_cheat_except_handlers(script)
         run1 = runner.run_python_code(script, paper_dir=paper_dir)
         sandbox_runs.append(run1)
+        if run1.exit_code == 1 and not run1.timed_out:
+            isolated_script = _isolate_unavailable_optional_import(script, run1.stderr)
+            if isolated_script != script:
+                script = isolated_script
+                run1 = runner.run_python_code(script, paper_dir=paper_dir)
+                sandbox_runs.append(run1)
 
         claim_exceptions = _extract_claim_exceptions(plan, run1.parsed_results)
         gross_mismatches = _find_gross_mismatches(run1.parsed_results)
+        unlocated = _unlocated_comparisons(ingested.paper_id, run1.parsed_results, manifest_map)
         needs_repair = (
             run1.exit_code != 0
             or not run1.parsed_results
             or bool(claim_exceptions)
             or bool(gross_mismatches)
+            or bool(unlocated)
             or has_cheat_except
         ) and not run1.timed_out and run1.exit_code != 125
         if needs_repair:
@@ -1187,12 +1352,19 @@ def audit_reproducibility(
                 f"EXIT_CODE: {run1.exit_code}\n"
                 f"CLAIMS_WITH_EXCEPTIONS: {sorted(claim_exceptions)}\n"
                 f"GROSS_VERIFIED_MISMATCHES: {json.dumps(gross_mismatches, ensure_ascii=False)}\n"
+                f"CLAIM_IDS_MISSING_VALID_SOURCE_LOCATIONS: {json.dumps(unlocated)}\n"
                 f"CHEAT_EXCEPT_HANDLER_DETECTED: {has_cheat_except}\n"
-                                "Inspect the failed operations in the script. Runtime output is retained "
+                "Use only stdlib, numpy, pandas, scipy, statsmodels, openpyxl, xlrd and rdata. "
+                "Put imports for a single calculation inside that claim's try block. "
+                "Inspect the failed operations in the script. Runtime output is retained "
                 "locally and is not included in the repair request.\n"
                 f"ORIGINAL SCRIPT:\n```python\n{script}\n```\n\n"
                 f"{_format_manifest_summary(ingested)[:16000]}\n\n"
-                "Preserve exact source_locations and evidence_basis on every decisive result. "
+                "For each listed claim with missing locations, add source_locations derived from "
+                "the exact rows and columns the script actually reads. If provenance cannot be "
+                "established, emit cannot_be_assessed. Use evidence_basis='recomputed' verbatim "
+                "for results obtained by a genuine computation. Preserve exact source_locations "
+                "and evidence_basis on other decisive results. "
                 "Use 1-based data_rows excluding headers and the exact sheet and columns. "
                 "Fix the Python script cleanly: ALWAYS pass skiprows = header_row_1based - 1 when "
                 "header_row_1based > 1, NEVER use assert, NEVER hardcode 'status': 'verified' "
@@ -1203,16 +1375,21 @@ def audit_reproducibility(
                 "columns), build notes inside the if/else result branch, and print "
                 "__AUDIT_JSON_START__ / __AUDIT_JSON_END__."
             )
-            repaired = llm_client.generate_structured(
-                stage="reproducibility_repair",
-                prompt=repair_prompt,
-                response_model=_ScriptRepair,
-                system_instruction="Fix the Python verification script without fabricating data.",
-                model=llm_client.settings.gemini_reasoning_model,
-                paper_id=ingested.paper_id,
-            )
-            script = repaired.fixed_script.strip()
-            if script:
+            fixed_script = ""
+            try:
+                repaired = llm_client.generate_structured(
+                    stage="reproducibility_repair",
+                    prompt=repair_prompt,
+                    response_model=_ScriptRepair,
+                    system_instruction="Fix the Python verification script without fabricating data.",
+                    model=llm_client.settings.gemini_reasoning_model,
+                    paper_id=ingested.paper_id,
+                )
+                fixed_script = repaired.fixed_script.strip()
+            except LLMQuotaOrTransportError:
+                _LOGGER.warning("Verification repair unavailable for %s", ingested.paper_id)
+            if fixed_script:
+                script = fixed_script
                 run2 = runner.run_python_code(script, paper_dir=paper_dir)
                 if _detect_cheat_except_handlers(script):
                     run2.parsed_results = {}
@@ -1221,6 +1398,8 @@ def audit_reproducibility(
                     ).strip()
                     run2.exit_code = 1
                 sandbox_runs.append(run2)
+            elif has_cheat_except:
+                run1.parsed_results = {}
         elif has_cheat_except:
             run1.parsed_results = {}
 
@@ -1261,6 +1440,7 @@ def audit_reproducibility(
         plan=plan,
         sandbox_runs=synthesis_runs,
         manifest_map=manifest_map,
+        script=script,
     )
 
     _review_contradictions(ingested, claims_result.claims, assessments, data_check, script, llm_client)
