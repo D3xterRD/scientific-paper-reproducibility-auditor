@@ -35,3 +35,10 @@ Run `e67a42f3f399` completed the three external dossiers in 144.37 s for an esti
 Run `4c5e2feffd81` completed and validated all three dossiers in 144.56 s for an estimated USD 0.019862 of API use. It used Gemini 3.5 Flash-Lite (14 recorded responses). It reproduced the energy boxplot median and whiskers (60, 10 and 170 Wh) from column Appliances, data rows 1–19,735, and both bicycle time-series row counts (17,379 hours and 731 days) from hour.csv and day.csv. The aggregate trip total remained unassessed because the source and export scopes were not proven equivalent.
 
 In the Horst rerun an unavailable optional library stopped unrelated checks at import time. The verifier now isolates an unavailable optional model import and repeats the script once so independent claims can still be checked. Each recorded run retains its original verdicts and timing.
+
+The isolated Horst rerun `acb4c518b6ae` completed in 43.79 s at an
+estimated USD 0.004779. Its generated script ran successfully and exposed
+three outputs with missing row/column provenance. The bounded repair now
+passes their claim IDs and asks for the exact locations read. Outputs stay
+unassessed when those locations cannot be substantiated. Results are
+retained when the provider cannot complete an optional repair.
