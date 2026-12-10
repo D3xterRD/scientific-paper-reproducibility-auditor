@@ -113,3 +113,19 @@ wetland bird total, contradicted the synthetic solar-energy total (42 kWh
 calculated versus 48 kWh reported), and kept the soil-retention claim
 unassessed because the raw measurements were withheld. The solar replay
 included live method review. These are synthetic tests with known answers.
+
+### Final acceptance runs
+
+- Starter collection `7eba0383377f`: five complete dossiers and a collection
+  summary in 141.53 s at an estimated USD 0.033952. All outputs and the five
+  Docker controls passed validation. The auditor reported 54 Cannot be
+  assessed. The collection result shows low decisive coverage.
+- Synthetic holdout `f629ef110021`: three complete dossiers and a collection
+  summary in 30.52 s at an estimated USD 0.004111. The system reproduced the
+  30-bird count and found 42 kWh in the meter data against 48 kWh reported.
+  It abstained on the soil median without raw observations.
+- The holdout exposed a mixed claim that linked the bird count to sampling
+  at dawn. The numeric evidence supports the count. After a separate protocol
+  guard was added, replay classified the two claims involving the observation
+  schedule as Cannot be assessed and preserved Verified for the bird total.
+  This adjustment was checked by replay against the saved Docker data.

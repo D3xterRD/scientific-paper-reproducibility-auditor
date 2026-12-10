@@ -209,3 +209,11 @@ The synthetic holdout covers a verified wetland survey count, a deliberately
 incorrect solar-energy total, and an unassessable soil-retention claim with
 the raw data withheld. The validation results and distinct replay results
 are in [the audit report](docs/audit-report.md).
+
+The latest full collection run, `7eba0383377f`, completed five dossiers in
+141.53 s (estimated USD 0.033952). Fifty-four claims remained Cannot be
+assessed. The synthetic holdout `f629ef110021` completed three dossiers in
+30.52 s (estimated USD 0.004111) and recovered the expected verified,
+contradicted and unassessable cases. The subsequent protocol guard was
+validated by replay. See the [audit report](docs/audit-report.md) for the
+observed distinction between numerical and methodological evidence.
