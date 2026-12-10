@@ -168,3 +168,15 @@ Run **390e9c62dfba** completed the five-paper collection in **290.95 s** at an e
 | Mathys | 51.76 s | 0.009855 | 0 / 0 / 11 |
 
 The compound Mathys claim covering 80,660 transcriptomes and 48 participants was Cannot be assessed. Earlier runs had produced a false contradiction from a subtotal and a premature verification of the entire claim from the participant count. The revised pipeline rejects both cases. The Cohen 805-case comparison and Parsons 18-of-149 claim also remained unassessed. All generated outputs are preserved locally, along with the historical runs.
+
+### Provider outage during the Docker benchmark
+
+Run `6f8869a3630f` produced five dossiers and a collection summary in 315.63 s
+(estimated USD 0.029210). Four papers completed. Cohen's data/code stage
+was interrupted by Gemini HTTP 503/504 responses, so its dossier is partial
+and the command returned nonzero. Across the five dossiers, all 54 claims
+were marked Cannot be assessed.
+
+The client now gives the first model that returns HTTP 502, 503, or 504
+one additional attempt after exhausting the fallback chain, with a two-second
+delay. The regression tests cover both recovery and persistent errors.

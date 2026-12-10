@@ -64,3 +64,15 @@ El caso sintético de instalación documentado en la auditoría admite la ejecuc
 desde src en Windows. El README también incluye comandos para Linux y macOS. En documentos
 largos se conserva un presupuesto de contexto y se declara la cobertura. El costo registrado
 sigue siendo una estimación de API.
+
+### Provider outage and bounded recovery
+
+Docker run `6f8869a3630f` completed four of five papers. The Cohen data/code
+stage recorded Gemini 503 and 504 errors and emitted a partial dossier.
+The collection summary was saved. All 54 claims were classified as Cannot
+be assessed. Wall time was 315.63 seconds and estimated cost USD 0.029210.
+
+The Gemini client now retries the first model that returns HTTP 502, 503,
+or 504 once after the regular model chain fails. A two-second delay precedes
+this attempt. Both successful retry and persistent outage are covered by
+regression tests. The suite passed 43 tests, Ruff and mypy.
