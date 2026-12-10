@@ -490,6 +490,7 @@ def _uncovered_claim_values(claim_values: list[str], reported: Any) -> list[str]
         if not re.search(r"[0-9]", raw):
             continue
         text = raw.strip()
+        text = re.sub(r"^n\s*=\s*(?=[+-]?\d)", "", text, flags=re.IGNORECASE)
         quantity_with_unit = re.fullmatch(
             r"([+-]?[0-9][0-9,.]*(?:[eE][+-]?[0-9]+)?)\s+[^\W\d_]+(?:\s+[^\W\d_]+){0,2}",
             text,
@@ -717,6 +718,15 @@ def _synthesize_assessments(
                 and not _copies_indexed_result(recomputed_dict, data_citations, manifest_map)
             )
             claim_anchored = bool(claim.citations)
+            # A numeric check cannot establish a qualitative protocol detail.
+            protocol_detail = claim.claim_type in {"methodological", "qualitative"} or bool(
+                re.search(
+                    r"\b(?:at (?:dawn|dusk|noon|midnight)|(?:once|twice) (?:each|per)|"
+                    r"(?:single|double)[ -]blind(?:ed)?|randomly assigned)\b",
+                    claim.claim_text,
+                    re.IGNORECASE,
+                )
+            )
 
             # Guardrail: Verified/Contradicted verdicts MUST cite an actual data/supplement file,
             # carry numeric recomputed values, have non-empty citations, and not diverge grossly.
@@ -728,6 +738,7 @@ def _synthesize_assessments(
             if (
                 raw_status == "verified"
                 and claim_anchored
+                and not protocol_detail
                 and precise
                 and independent
                 and has_numeric
@@ -790,6 +801,7 @@ def _synthesize_assessments(
                     script_exc = f"Key/Runtime error: {notes}"
                 is_guardrail_reject = raw_status in {"verified", "contradicted"} and (
                     not claim_anchored
+                    or (raw_status == "verified" and protocol_detail)
                     or not precise
                     or not independent
                     or not has_numeric
@@ -809,6 +821,8 @@ def _synthesize_assessments(
                     reason = "The evidence supports table consistency only, without an independent recomputation."
                 elif is_guardrail_reject and uncovered:
                     reason = f"Verification did not cover the reported quantities: {', '.join(uncovered)}."
+                elif raw_status == "verified" and protocol_detail:
+                    reason = "The numerical result does not establish the stated protocol details."
                 elif is_guardrail_reject:
                     reason = (
                         "Rejected ungrounded or non-computational verification check "
