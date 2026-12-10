@@ -174,7 +174,7 @@ def _cmd_run(
             dossier, md_path = write_dossier(
                 ingested, claims, repro, fig_audit, llm_client, output_dir
             )
-        except (OSError, ValueError, LLMQuotaOrTransportError) as exc:
+        except (OSError, ValueError, RuntimeError) as exc:
             paper_id = pdir.resolve().name
             message = f"{type(exc).__name__}: {exc}"
             tracker.report.paper_errors[paper_id] = message

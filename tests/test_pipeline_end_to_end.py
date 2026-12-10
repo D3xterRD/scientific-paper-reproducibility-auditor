@@ -234,6 +234,11 @@ def test_validate_dossier_blocks_invalid_citations_and_missing_sections(tmp_path
     with pytest.raises(DossierValidationError, match="quote does not appear"):
         validate_dossier(fabricated, render_dossier_markdown(fabricated), ingested)
 
+    page_only = fabricated.model_copy(deep=True)
+    page_only.evidence_check[0].citations[0].chunk_id = None
+    with pytest.raises(DossierValidationError, match="quote does not appear"):
+        validate_dossier(page_only, render_dossier_markdown(page_only), ingested)
+
     repeated = dossier.model_copy(deep=True)
     repeated.evidence_check.append(repeated.evidence_check[0])
     with pytest.raises(DossierValidationError, match="Duplicate"):
@@ -562,6 +567,8 @@ def test_full_run_attempts_later_papers_and_reports_partial_failure(
 
     def broken_ingest(path: Path, *_args, **_kwargs):
         attempted.append(path.name)
+        if path.name == "a":
+            raise RuntimeError("Fixture parser failed")
         raise OSError("Fixture read failed")
 
     monkeypatch.setattr(cli, "ingest_paper_folder", broken_ingest)
