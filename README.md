@@ -180,3 +180,10 @@ were marked Cannot be assessed.
 The client now gives the first model that returns HTTP 502, 503, or 504
 one additional attempt after exhausting the fallback chain, with a two-second
 delay. The regression tests cover both recovery and persistent errors.
+
+The isolated Cohen recovery `a9eb81766795` completed in Docker in 37.06 s
+(estimated USD 0.006645), with no provider errors. The dossier passed
+structural validation. The two automated contradictions require manual
+review. The age comparison used a different calculation than the reported
+median, and the concordance check did not establish equivalence with the
+paper's matching procedure. The rerun is separate from the collection benchmark.

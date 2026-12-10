@@ -76,3 +76,10 @@ The Gemini client now retries the first model that returns HTTP 502, 503,
 or 504 once after the regular model chain fails. A two-second delay precedes
 this attempt. Both successful retry and persistent outage are covered by
 regression tests. The suite passed 43 tests, Ruff and mypy.
+
+The isolated Cohen recovery `a9eb81766795` completed in Docker in 37.06 s
+(estimated USD 0.006645), with no provider errors. The dossier passed
+structural validation. The two automated contradictions require manual
+review. The age comparison used a different calculation than the reported
+median, and the concordance check did not establish equivalence with the
+paper's matching procedure. The rerun is separate from the collection benchmark.
