@@ -4,19 +4,21 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, TypeVar
 
 from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from paper_auditor.config import AuditorSettings
 from paper_auditor.telemetry import TelemetryTracker
 
 _LOGGER = logging.getLogger(__name__)
 T = TypeVar("T", bound=BaseModel)
+Result = TypeVar("Result")
 
 
 class LLMQuotaOrTransportError(RuntimeError):
@@ -38,7 +40,7 @@ class GeminiClient:
     def _get_client(self) -> genai.Client:
         if self._client is None:
             if not self.settings.gemini_api_key:
-                raise RuntimeError(
+                raise LLMQuotaOrTransportError(
                     "GEMINI_API_KEY is missing. Set it in your environment or local .env file."
                 )
             self._client = genai.Client(
@@ -82,11 +84,17 @@ class GeminiClient:
         contents: list[Any],
         config: types.GenerateContentConfig,
         paper_id: str | None,
-    ) -> tuple[str, str]:
+        parse: Callable[[str], Result],
+    ) -> Result:
         client = self._get_client()
         errors: list[str] = []
 
-        for model_name in self._candidate_models(preferred_model):
+        candidates = self._candidate_models(preferred_model)
+        fallback_count = len(candidates)
+        for attempt, model_name in enumerate(candidates):
+            if attempt == fallback_count:
+                _LOGGER.info("Retrying transient Gemini failure after exhausting fallbacks.")
+                time.sleep(2.0)
             start = time.perf_counter()
             try:
                 response = client.models.generate_content(
@@ -111,8 +119,18 @@ class GeminiClient:
                 text = response.text or ""
                 if not text.strip():
                     raise RuntimeError(f"Empty response from model {model_name}")
-                return text, model_name
-            except (genai_errors.APIError, RuntimeError, OSError, TimeoutError) as exc:
+                return parse(text)
+            except ValidationError as exc:
+                msg = f"{model_name}: response schema validation failed ({exc.error_count()} errors)"
+                _LOGGER.warning("Gemini returned an invalid response (%s).", msg)
+                errors.append(msg)
+            except (genai_errors.APIError, RuntimeError, OSError) as exc:
+                if (
+                    len(candidates) == fallback_count
+                    and isinstance(exc, genai_errors.APIError)
+                    and exc.code in {502, 503, 504}
+                ):
+                    candidates.append(model_name)
                 msg = f"{model_name}: {type(exc).__name__}: {str(exc)[:200]}"
                 _LOGGER.warning("Gemini call failed (%s); trying next fallback if available.", msg)
                 errors.append(msg)
@@ -136,14 +154,14 @@ class GeminiClient:
             system_instruction=system_instruction,
             temperature=temperature,
         )
-        text, _ = self._invoke_with_fallback(
+        return self._invoke_with_fallback(
             stage=stage,
             preferred_model=preferred,
             contents=self._build_contents(prompt, images),
             config=config,
             paper_id=paper_id,
+            parse=str,
         )
-        return text
 
     def generate_structured(
         self,
@@ -165,11 +183,11 @@ class GeminiClient:
             response_mime_type="application/json",
             response_schema=response_model,
         )
-        raw_json, _ = self._invoke_with_fallback(
+        return self._invoke_with_fallback(
             stage=stage,
             preferred_model=preferred,
             contents=self._build_contents(prompt, images),
             config=config,
             paper_id=paper_id,
+            parse=response_model.model_validate_json,
         )
-        return response_model.model_validate_json(raw_json)

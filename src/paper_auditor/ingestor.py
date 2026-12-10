@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import json
 import logging
@@ -167,12 +168,21 @@ def _classify_file(path: Path) -> FileCategory:
     return "other"
 
 
+def _is_post_publication_notice(path: Path) -> bool:
+    words = re.sub(r"[^a-z0-9]+", " ", path.stem.lower()).split()
+    return bool({"correction", "corrigendum", "erratum", "retraction"}.intersection(words))
+
+
 def _find_primary_pdf(paper_dir: Path) -> Path | None:
     """Locate paper.pdf or fallback to the first PDF in the paper root."""
     exact = paper_dir / "paper.pdf"
-    if exact.is_file():
+    if exact.is_file() and exact.resolve().is_relative_to(paper_dir):
         return exact
-    root_pdfs = sorted(p for p in paper_dir.iterdir() if p.is_file() and p.suffix.lower() == ".pdf")
+    root_pdfs = sorted(
+        p for p in paper_dir.iterdir()
+        if p.is_file() and p.resolve().is_relative_to(paper_dir)
+        and p.suffix.lower() == ".pdf" and not _is_post_publication_notice(p)
+    )
     return root_pdfs[0] if root_pdfs else None
 
 
@@ -234,14 +244,57 @@ def _extract_block_text_and_style(block: dict[str, Any]) -> tuple[str, float, bo
     return text, dom_size, mostly_bold
 
 
+_SINGLE_WORD_HEADINGS = {
+    "abstract": "Abstract",
+    "summary": "Summary",
+    "introduction": "Introduction",
+    "background": "Background",
+    "methods": "Methods",
+    "results": "Results",
+    "discussion": "Discussion",
+    "conclusion": "Conclusion",
+    "conclusions": "Conclusions",
+    "references": "References",
+    "acknowledgments": "Acknowledgments",
+    "acknowledgements": "Acknowledgements",
+}
+
+
+def _canonicalize_heading(text: str) -> str:
+    """Repair PDF ligature/spacing splits inside canonical single-word section titles."""
+    stripped = text.strip()
+    if " " not in stripped:
+        return text
+    collapsed = re.sub(r"[^a-z]", "", stripped.lower())
+    if collapsed in _SINGLE_WORD_HEADINGS and len(stripped) <= len(collapsed) + 3:
+        return _SINGLE_WORD_HEADINGS[collapsed]
+    return text
+
+
+def _bbox_inside_any(
+    bbox: tuple[float, float, float, float],
+    containers: list[tuple[float, float, float, float]],
+) -> bool:
+    """Return True if the block's center lies inside any extracted table bbox."""
+    if not containers:
+        return False
+    cx = (bbox[0] + bbox[2]) / 2.0
+    cy = (bbox[1] + bbox[3]) / 2.0
+    for tx0, ty0, tx1, ty1 in containers:
+        if (tx0 - 2.0) <= cx <= (tx1 + 2.0) and (ty0 - 2.0) <= cy <= (ty1 + 2.0):
+            return True
+    return False
+
+
 def _is_heading_candidate(text: str, font_size: float, mostly_bold: bool, body_size: float) -> bool:
     """Heuristically identify section headings while avoiding captions and OCR noise."""
     if not text or len(text) > 120 or _CAPTION_RE.match(text):
         return False
-    words = text.split()
+    canonical = _canonicalize_heading(text)
+    words = canonical.split()
     if len(words) > 14:
         return False
-    lowered = re.sub(r"^\d+(?:\.\d+)*\.?\s*", "", text).strip().rstrip(":").lower()
+    lowered = re.sub(r"^\d+(?:\.\d+)*\.?\s*", "", canonical).strip().rstrip(":").lower()
     if lowered in _COMMON_HEADINGS:
         return True
     non_space = re.sub(r"\s+", "", text)
@@ -304,8 +357,12 @@ def _rows_to_markdown(headers: list[str], rows: list[list[str]]) -> str:
 
 
 def _source_slug(source_file: str) -> str:
-    """Create a collision-free identifier prefix from a relative file path."""
-    return re.sub(r"[^a-zA-Z0-9]+", "_", source_file).strip("_") or "doc"
+    """Give each PDF a stable prefix, including files whose display names normalize alike."""
+    if source_file == "paper.pdf":
+        return "paper_pdf"
+    stem = re.sub(r"[^a-zA-Z0-9]+", "_", source_file).strip("_")[:48] or "doc"
+    digest = hashlib.sha256(source_file.encode("utf-8")).hexdigest()[:24]
+    return f"{stem}_{digest}"
 
 
 def _extract_tables_from_page(
@@ -560,7 +617,7 @@ def _extract_pdf_artifacts(
                 needs_ocr_pages.append(page_num)
 
             page_dict = page.get_text("dict")
-            para_idx = 0
+            parsed_blocks: list[tuple[str, float, bool, tuple[float, float, float, float]]] = []
             figure_captions: list[tuple[tuple[float, float, float, float], str]] = []
             table_captions: list[tuple[tuple[float, float, float, float], str]] = []
 
@@ -570,7 +627,6 @@ def _extract_pdf_artifacts(
                 text, font_size, mostly_bold = _extract_block_text_and_style(block)
                 if not text:
                     continue
-                para_idx += 1
                 raw_bbox = block.get("bbox", (0.0, 0.0, 0.0, 0.0))
                 bbox = (
                     round(float(raw_bbox[0]), 2),
@@ -578,17 +634,34 @@ def _extract_pdf_artifacts(
                     round(float(raw_bbox[2]), 2),
                     round(float(raw_bbox[3]), 2),
                 )
-
-                block_kind: Literal["paragraph", "heading", "caption"] = "paragraph"
-                if _is_heading_candidate(text, font_size, mostly_bold, body_size):
-                    current_section = text
-                    block_kind = "heading"
-                elif _CAPTION_RE.match(text):
-                    block_kind = "caption"
+                parsed_blocks.append((text, font_size, mostly_bold, bbox))
+                if _CAPTION_RE.match(text):
                     if _FIGURE_CAPTION_RE.match(text):
                         figure_captions.append((bbox, text))
                     elif _TABLE_CAPTION_RE.match(text):
                         table_captions.append((bbox, text))
+
+            drawing_count = len(page.get_drawings())
+            page_tables = _extract_tables_from_page(
+                pymupdf_page=page,
+                pdf_path=pdf_path,
+                paper_id=paper_id,
+                source_file=source_file,
+                page_num=page_num,
+                table_captions=table_captions,
+                drawing_count=drawing_count,
+            )
+            tables.extend(page_tables)
+            table_bboxes = [t.bbox for t in page_tables if t.bbox is not None]
+
+            for para_idx, (text, font_size, mostly_bold, bbox) in enumerate(parsed_blocks, start=1):
+                block_kind: Literal["paragraph", "heading", "caption"] = "paragraph"
+                inside_table = _bbox_inside_any(bbox, table_bboxes)
+                if not inside_table and _is_heading_candidate(text, font_size, mostly_bold, body_size):
+                    current_section = _canonicalize_heading(text)
+                    block_kind = "heading"
+                elif _CAPTION_RE.match(text):
+                    block_kind = "caption"
 
                 chunks.append(
                     DocumentChunk(
@@ -603,19 +676,6 @@ def _extract_pdf_artifacts(
                         block_kind=block_kind,
                     )
                 )
-
-            drawing_count = len(page.get_drawings())
-            tables.extend(
-                _extract_tables_from_page(
-                    pymupdf_page=page,
-                    pdf_path=pdf_path,
-                    paper_id=paper_id,
-                    source_file=source_file,
-                    page_num=page_num,
-                    table_captions=table_captions,
-                    drawing_count=drawing_count,
-                )
-            )
 
             allow_render = is_primary or needs_ocr or bool(figure_captions)
             if allow_render and renders_used >= render_budget:
@@ -698,7 +758,7 @@ def _extract_categorical_values(
     headers: list[str],
     scanned_rows: list[list[Any]],
 ) -> dict[str, list[str]]:
-    """Summarize low-cardinality string values (2..12 distinct entries) across scanned rows."""
+    """Summarize low-cardinality string values (2..50 distinct entries) across scanned rows."""
     cats: dict[str, list[str]] = {}
     if not scanned_rows:
         return cats
@@ -716,12 +776,85 @@ def _extract_categorical_values(
             if not s or len(s) > 40:
                 continue
             seen.add(s)
-            if len(seen) > 12:
+            if len(seen) > 50:
                 valid = False
                 break
-        if valid and 2 <= len(seen) <= 12 and col_idx < width:
-            cats[col_name] = sorted(seen)
+        if valid and 2 <= len(seen) <= 50 and col_idx < width:
+            cats[col_name] = sorted(seen)[:50]
     return cats
+
+
+_FOOTNOTE_PREFIX_RE = re.compile(
+    r"^(?:[\*\†\‡\§¶]|note[s]?\s*:|abbreviations?\s*:|na\s*:|nos\s*:)",
+    re.IGNORECASE,
+)
+
+
+def _detect_trailing_footer(
+    rows_after_header: list[list[Any]],
+    width: int,
+) -> tuple[list[list[Any]], int, list[str]]:
+    """Strip trailing blank separator rows and footnote blocks at the end of a sheet."""
+    if not rows_after_header:
+        return [], 0, []
+
+    row_stats: list[tuple[int, str]] = []
+    for row in rows_after_header:
+        non_empty = [
+            _normalize_whitespace(str(_json_safe(cell)))
+            for cell in row[: max(width, len(row))]
+            if _is_non_empty_cell(cell)
+        ]
+        first_val = non_empty[0] if len(non_empty) == 1 else ""
+        row_stats.append((len(non_empty), first_val))
+
+    # Count trailing completely blank rows first.
+    end = len(rows_after_header)
+    while end > 0 and row_stats[end - 1][0] == 0:
+        end -= 1
+
+    # Detect trailing footnote rows when tables are multi-column (width >= 3).
+    multi_cell_above = sum(1 for cnt, _ in row_stats[:end] if cnt >= 2)
+    note_start = end
+    has_blank_separator = False
+    single_cell_notes: list[str] = []
+
+    if width >= 3 and multi_cell_above >= 2:
+        idx = end - 1
+        while idx >= 0:
+            cnt, single_text = row_stats[idx]
+            if cnt == 0:
+                has_blank_separator = True
+                note_start = idx
+                idx -= 1
+            elif cnt == 1:
+                single_cell_notes.append(single_text)
+                note_start = idx
+                idx -= 1
+            else:
+                break
+
+        looks_like_footer = bool(single_cell_notes) and (
+            has_blank_separator
+            or len(single_cell_notes) >= 2
+            or any(
+                bool(_FOOTNOTE_PREFIX_RE.match(txt)) or len(txt) > 50
+                for txt in single_cell_notes
+            )
+        )
+        if not looks_like_footer:
+            note_start = end
+            single_cell_notes = []
+
+    clean_rows = rows_after_header[:note_start]
+    # Also exclude any empty trailing rows immediately before note_start.
+    clean_end = len(clean_rows)
+    while clean_end > 0 and row_stats[clean_end - 1][0] == 0:
+        clean_end -= 1
+    stripped_count = len(rows_after_header) - clean_end
+    clean_rows = clean_rows[:clean_end]
+    notes_preview = [txt[:140] for txt in reversed(single_cell_notes)][:5]
+    return clean_rows, stripped_count, notes_preview
 
 
 def _build_sheet_summary_from_rows(
@@ -731,10 +864,18 @@ def _build_sheet_summary_from_rows(
     scanned_data_rows: list[list[Any]] | None = None,
     total_rows: int,
     total_cols: int,
+    all_rows_scanned: bool = False,
 ) -> SheetSummary:
     """Construct a SheetSummary from bounded preview rows without loading whole workbooks."""
     if not preview_rows:
-        return SheetSummary(sheet_name=sheet_name, n_rows=0, n_cols=0, row_range="0..0")
+        return SheetSummary(
+            sheet_name=sheet_name,
+            n_rows=0,
+            data_row_count=0,
+            trailing_note_rows=0,
+            n_cols=0,
+            row_range="0..0",
+        )
 
     header_idx = _detect_header_row_index(preview_rows)
     header_raw = preview_rows[header_idx]
@@ -744,25 +885,41 @@ def _build_sheet_summary_from_rows(
     width = max(trimmed_width, min(total_cols, len(header_raw)))
     headers = _make_unique_headers(header_raw[:width])
 
-    data_rows = preview_rows[header_idx + 1 : header_idx + 6]
-    sample_dicts: list[dict[str, Any]] = []
-    for row in data_rows:
-        if not any(_json_safe(c) is not None and str(c).strip() != "" for c in row[:width]):
-            continue
-        padded = (row + [None] * width)[:width]
-        sample_dicts.append({headers[i]: _json_safe(padded[i]) for i in range(width)})
-
-    cat_source = (
+    raw_after_header = (
         scanned_data_rows[header_idx + 1 :]
         if scanned_data_rows is not None
         else preview_rows[header_idx + 1 :]
     )
-    categorical_values = _extract_categorical_values(headers, cat_source)
-    effective_data_rows = max(0, total_rows - (header_idx + 1))
-    row_range = f"{header_idx + 2}..{total_rows}" if effective_data_rows > 0 else "0..0"
+    if all_rows_scanned or scanned_data_rows is None or total_rows <= len(scanned_data_rows):
+        clean_after_header, trailing_notes, notes_preview = _detect_trailing_footer(
+            raw_after_header, width
+        )
+        effective_data_rows = len(raw_after_header)
+        data_row_count = len(clean_after_header)
+    else:
+        clean_after_header = raw_after_header
+        trailing_notes = 0
+        notes_preview = []
+        effective_data_rows = max(0, total_rows - (header_idx + 1))
+        data_row_count = effective_data_rows
+
+    sample_dicts: list[dict[str, Any]] = []
+    for row in clean_after_header[:8]:
+        if not any(_is_non_empty_cell(c) for c in row[:width]):
+            continue
+        padded = (row + [None] * width)[:width]
+        sample_dicts.append({headers[i]: _json_safe(padded[i]) for i in range(width)})
+        if len(sample_dicts) >= 5:
+            break
+
+    categorical_values = _extract_categorical_values(headers, clean_after_header)
+    row_range = f"{header_idx + 2}..{header_idx + 1 + effective_data_rows}" if effective_data_rows > 0 else "0..0"
     return SheetSummary(
         sheet_name=sheet_name,
         n_rows=effective_data_rows,
+        data_row_count=data_row_count,
+        trailing_note_rows=trailing_notes,
+        trailing_notes_preview=notes_preview,
         n_cols=max(total_cols, len(headers)),
         header_row_1based=header_idx + 1,
         columns=headers,
@@ -778,22 +935,37 @@ def _inspect_delimited(path: Path, sep: str) -> list[SheetSummary]:
     last_exc: Exception | None = None
     for enc in encodings:
         try:
-            with path.open("r", encoding=enc, errors="replace") as handle:
-                total_lines = sum(1 for _ in handle)
+            with path.open("r", encoding=enc, newline="") as handle:
+                records = csv.reader(handle, delimiter=sep)
+                total_lines = sum(1 for row in records if row and (len(row) > 1 or row[0].strip()))
             df = pd.read_csv(path, sep=sep, nrows=2500, encoding=enc)
             cols = [str(c) for c in df.columns]
             dtypes = {str(col): str(dtype) for col, dtype in df.dtypes.items()}
-            sample_rows = [
-                {str(k): _json_safe(v) for k, v in rec.items()}
-                for rec in df.head(5).to_dict(orient="records")
-            ]
-            categorical_values = _extract_categorical_values(cols, df.values.tolist())
+            raw_rows = df.values.tolist()
             n_rows = max(0, total_lines - 1)
+            if n_rows <= 2500:
+                clean_rows, trailing_notes, notes_preview = _detect_trailing_footer(
+                    raw_rows, len(cols)
+                )
+                data_row_count = len(clean_rows)
+            else:
+                clean_rows = raw_rows
+                trailing_notes = 0
+                notes_preview = []
+                data_row_count = n_rows
+            sample_rows = [
+                {cols[i]: _json_safe(row[i]) for i in range(len(cols))}
+                for row in clean_rows[:5]
+            ]
+            categorical_values = _extract_categorical_values(cols, clean_rows)
             row_range = f"1..{n_rows}" if n_rows > 0 else "0..0"
             return [
                 SheetSummary(
                     sheet_name="default",
                     n_rows=n_rows,
+                    data_row_count=data_row_count,
+                    trailing_note_rows=trailing_notes,
+                    trailing_notes_preview=notes_preview,
                     n_cols=len(cols),
                     header_row_1based=1,
                     columns=cols,
@@ -803,14 +975,14 @@ def _inspect_delimited(path: Path, sep: str) -> list[SheetSummary]:
                     sample_rows=sample_rows,
                 )
             ]
-        except (OSError, UnicodeDecodeError, ValueError, pd.errors.ParserError, pd.errors.EmptyDataError) as exc:
+        except (OSError, UnicodeDecodeError, ValueError, csv.Error, pd.errors.ParserError, pd.errors.EmptyDataError) as exc:
             last_exc = exc
     raise RuntimeError(f"Failed to parse delimited file: {last_exc}")
 
 
 def _inspect_xlsx(path: Path) -> list[SheetSummary]:
     """Inspect .xlsx sheets in read-only mode so large multi-MB workbooks stay fast."""
-    scan_limit = 2500 if path.stat().st_size <= 8_000_000 else 100
+    scan_limit = 5000 if path.stat().st_size <= 10_000_000 else 100
     wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
     try:
         summaries: list[SheetSummary] = []
@@ -818,14 +990,21 @@ def _inspect_xlsx(path: Path) -> list[SheetSummary]:
             ws = wb[name]
             scanned: list[list[Any]] = []
             max_seen_cols = 0
+            truncated = False
             for idx, row in enumerate(ws.iter_rows(values_only=True)):
                 row_list = list(row)
                 max_seen_cols = max(max_seen_cols, len(row_list))
                 if idx < scan_limit:
                     scanned.append(row_list)
                 else:
+                    truncated = True
                     break
-            total_rows = int(ws.max_row) if ws.max_row is not None else len(scanned)
+            all_scanned = not truncated
+            total_rows = (
+                int(ws.max_row)
+                if truncated and ws.max_row is not None
+                else len(scanned)
+            )
             total_cols = int(ws.max_column) if ws.max_column is not None else max_seen_cols
             summaries.append(
                 _build_sheet_summary_from_rows(
@@ -834,6 +1013,7 @@ def _inspect_xlsx(path: Path) -> list[SheetSummary]:
                     scanned_data_rows=scanned,
                     total_rows=total_rows,
                     total_cols=total_cols,
+                    all_rows_scanned=all_scanned,
                 )
             )
         return summaries
@@ -848,7 +1028,8 @@ def _inspect_xls(path: Path) -> list[SheetSummary]:
         summaries: list[SheetSummary] = []
         for sheet_name in wb.sheet_names():
             ws = wb.sheet_by_name(sheet_name)
-            scanned = [ws.row_values(r) for r in range(min(ws.nrows, 2500))]
+            scan_cap = 5000
+            scanned = [ws.row_values(r) for r in range(min(ws.nrows, scan_cap))]
             summaries.append(
                 _build_sheet_summary_from_rows(
                     sheet_name=sheet_name,
@@ -856,6 +1037,7 @@ def _inspect_xls(path: Path) -> list[SheetSummary]:
                     scanned_data_rows=scanned,
                     total_rows=ws.nrows,
                     total_cols=ws.ncols,
+                    all_rows_scanned=ws.nrows <= scan_cap,
                 )
             )
         return summaries
@@ -990,7 +1172,9 @@ def ingest_paper_folder(
         raise FileNotFoundError(f"Paper directory does not exist: {resolved_dir}")
 
     paper_id = resolved_dir.name
-    paper_out_dir = output_root.resolve() / paper_id
+    paper_out_dir = (output_root.resolve() / paper_id).resolve()
+    if paper_out_dir.is_relative_to(resolved_dir):
+        raise ValueError(f"Output directory overlaps input paper: {paper_out_dir}")
     figures_dir = paper_out_dir / "figures"
     paper_out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1018,6 +1202,8 @@ def ingest_paper_folder(
         chunks.extend(c_list)
         tables.extend(t_list)
         figures.extend(f_list)
+        if rep.parse_error:
+            warnings.append(f"Failed to parse primary PDF {primary_rel}: {rep.parse_error}")
         if rep.needs_ocr_pages:
             warnings.append(
                 f"{primary_rel} has low-text/scanned pages requiring visual inspection: {rep.needs_ocr_pages}"
@@ -1025,7 +1211,7 @@ def ingest_paper_folder(
 
     readme_path = resolved_dir / "README.md"
     readme_text: str | None = None
-    if readme_path.is_file():
+    if readme_path.is_file() and readme_path.resolve().is_relative_to(resolved_dir):
         readme_text = readme_path.read_text(encoding="utf-8", errors="replace")
         for idx, para in enumerate(
             [p.strip() for p in readme_text.split("\n\n") if p.strip()], start=1
@@ -1049,6 +1235,12 @@ def ingest_paper_folder(
         rel = path.relative_to(resolved_dir)
         rel_str = rel.as_posix()
         if primary_rel and rel_str == primary_rel:
+            continue
+        # Published reviews and post-publication notices are outside the evidence policy.
+        if path.is_symlink() or not path.resolve().is_relative_to(resolved_dir):
+            continue
+        if _is_post_publication_notice(rel):
+            warnings.append(f"Excluded post-publication notice from evidence: {rel_str}")
             continue
         if rel_str == "README.md":
             continue

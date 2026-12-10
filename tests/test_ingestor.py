@@ -10,7 +10,11 @@ import pymupdf
 import pytest
 
 from paper_auditor.config import estimate_cost_usd, load_settings
-from paper_auditor.ingestor import _is_heading_candidate, ingest_paper_folder
+from paper_auditor.ingestor import (
+    _canonicalize_heading,
+    _is_heading_candidate,
+    ingest_paper_folder,
+)
 from paper_auditor.schemas import (
     DataAndCodeCheck,
     EditorialRecommendation,
@@ -158,3 +162,68 @@ def test_grouped_excel_header_and_categorical_values(tmp_path: Path) -> None:
     assert sh.columns == ["patient_id", "group", "score", "pval", "adj_pval", "status"]
     assert sh.categorical_values["group"] == ["Case", "Normal"]
     assert sh.categorical_values["status"] == ["Negative", "Positive"]
+
+
+def test_trailing_footer_detection_and_heading_cleanup(tmp_path: Path) -> None:
+    """Ingestor counts clean data rows separately from Excel footnotes and cleans split titles."""
+    assert _canonicalize_heading("Abstr act") == "Abstract"
+
+    paper_dir = tmp_path / "77_FooterSheet"
+    (paper_dir / "data").mkdir(parents=True)
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.title = "Table S4"
+    ws.append(["Supplementary Table S4"])
+    ws.append(["patient_id", "tumor_type", "stage", "result"])
+    ws.append(["P1", "Normal", "I", "Negative"])
+    ws.append(["P2", "Ovary", "II", "Positive"])
+    ws.append(["P3", "Liver", "III", "Positive"])
+    ws.append([None, None, None, None])
+    ws.append(["NA: Not applicable", None, None, None])
+    ws.append(["*Previously analyzed subset", None, None, None])
+    wb.save(str(paper_dir / "data" / "footer.xlsx"))
+    wb.close()
+
+    ingested = ingest_paper_folder(paper_dir, tmp_path / "out")
+    sh = ingested.data_manifest[0].sheets[0]
+    assert sh.header_row_1based == 2
+    assert sh.n_rows == 6
+    assert sh.data_row_count == 3
+    assert sh.trailing_note_rows == 3
+    assert "NA: Not applicable" in sh.trailing_notes_preview[0]
+    assert "NA: Not applicable" not in sh.categorical_values.get("patient_id", [])
+    assert sh.categorical_values["tumor_type"] == ["Liver", "Normal", "Ovary"]
+
+
+def test_excludes_post_publication_notices_from_evidence(tmp_path: Path) -> None:
+    paper_dir = tmp_path / "paper"
+    paper_dir.mkdir()
+    _create_synthetic_pdf(paper_dir / "author_correction.pdf")
+    _create_synthetic_pdf(paper_dir / "original_article.pdf")
+
+    result = ingest_paper_folder(paper_dir, tmp_path / "out")
+
+    assert result.primary_pdf == "original_article.pdf"
+    assert all(chunk.source_file != "author_correction.pdf" for chunk in result.chunks)
+    assert not result.data_manifest
+
+def test_ingest_keeps_ids_unique_for_similar_supplement_names(tmp_path: Path) -> None:
+    paper_dir = tmp_path / "study"
+    supplements = paper_dir / "supplements"
+    supplements.mkdir(parents=True)
+    _create_synthetic_pdf(paper_dir / "paper.pdf")
+    _create_synthetic_pdf(supplements / "dataset-a.pdf")
+    _create_synthetic_pdf(supplements / "dataset_a.pdf")
+    ingested = ingest_paper_folder(paper_dir, tmp_path / "output")
+
+    assert len({item.chunk_id for item in ingested.chunks}) == len(ingested.chunks)
+    assert len({item.image_path for item in ingested.figures}) == len(ingested.figures)
+    assert any(item.chunk_id.startswith("paper_pdf__") for item in ingested.chunks)
+
+def test_manifest_counts_logical_csv_records(tmp_path: Path) -> None:
+    from paper_auditor.ingestor import _inspect_delimited
+
+    data = tmp_path / "records.csv"
+    data.write_text('id,note\nA,"two\nlines"\nB,plain\n', encoding="utf-8")
+    assert _inspect_delimited(data, ",")[0].n_rows == 2

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import unicodedata
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
@@ -69,6 +70,9 @@ class SheetSummary(BaseModel):
 
     sheet_name: str
     n_rows: int
+    data_row_count: int = 0
+    trailing_note_rows: int = 0
+    trailing_notes_preview: list[str] = Field(default_factory=list)
     n_cols: int
     header_row_1based: int = 1
     columns: list[str] = Field(default_factory=list)
@@ -144,6 +148,20 @@ class IngestedPaper(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+def _normalized_source(text: str) -> str:
+    return " ".join(unicodedata.normalize("NFKC", text).split())
+
+
+def quote_is_grounded(quote: str, source: str) -> bool:
+    normalized = _normalized_source(quote)
+    return bool(normalized) and normalized in _normalized_source(source)
+
+
+def grounded_quote(quote: str, source: str) -> str:
+    """Use a source-backed excerpt even when the model suggested unrelated text."""
+    return _normalized_source(quote if quote_is_grounded(quote, source) else source[:250])
+
+
 class Citation(BaseModel):
     """Exact traceable pointer into indexed paper text, tables, figures, or files."""
 
@@ -156,7 +174,30 @@ class Citation(BaseModel):
     table_id: str | None = None
     figure_id: str | None = None
     line_range: str | None = None
+    sheet: str | None = None
+    data_rows: tuple[int, int] | None = None
+    columns: list[str] = Field(default_factory=list)
+    object_name: str | None = None
     quote: str = ""
+
+
+def location_is_indexed(cite: Citation, entry: DataFileEntry) -> bool:
+    if cite.source_file != entry.rel_path or not cite.columns:
+        return False
+    if cite.sheet and cite.data_rows and not cite.object_name:
+        first, last = cite.data_rows
+        return any(
+            sheet.sheet_name == cite.sheet
+            and 1 <= first <= last <= sheet.data_row_count
+            and set(cite.columns) <= set(sheet.columns)
+            for sheet in entry.sheets
+        )
+    if cite.object_name and cite.sheet is None and cite.data_rows is None:
+        return any(
+            obj.name == cite.object_name and set(cite.columns) <= set(obj.columns)
+            for obj in entry.r_objects
+        )
+    return False
 
 
 class Claim(BaseModel):
@@ -283,6 +324,7 @@ class ReproducibilityAuditResult(BaseModel):
     data_and_code_check: DataAndCodeCheck = Field(default_factory=DataAndCodeCheck)
     verification_script: str = ""
     sandbox_runs: list[SandboxExecutionResult] = Field(default_factory=list)
+    empty_input_control: SandboxExecutionResult | None = None
 
 
 class ConsistencyFinding(BaseModel):
@@ -338,4 +380,7 @@ class RunReport(BaseModel):
     finished_at_iso: str | None = None
     total_duration_seconds: float = 0.0
     total_estimated_cost_usd: float = 0.0
+    paper_duration_seconds: dict[str, float] = Field(default_factory=dict)
+    paper_errors: dict[str, str] = Field(default_factory=dict)
+    collection_error: str | None = None
     records: list[ModelRunRecord] = Field(default_factory=list)

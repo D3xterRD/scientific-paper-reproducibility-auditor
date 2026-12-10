@@ -19,6 +19,7 @@ from paper_auditor.schemas import (
     ExtractedTable,
     FigureTableAuditResult,
     IngestedPaper,
+    grounded_quote,
 )
 
 _MAX_FIGURES_TO_ATTACH = 8
@@ -81,7 +82,7 @@ def _build_audit_prompt(
     claims_result: ClaimExtractionResult,
     selected_figs: list[tuple[ExtractedFigure, Path]],
 ) -> str:
-    """Assemble claims, extracted tables, corrections, and figure labels."""
+    """Assemble claims, extracted tables, and figure labels."""
     parts: list[str] = [f"PAPER_ID: {ingested.paper_id}", "", "=== NUMBERED CLAIMS ==="]
     for c in claims_result.claims:
         parts.append(
@@ -97,13 +98,12 @@ def _build_audit_prompt(
                 break
             parts.append(block)
 
-    # Include corrections, reporting summaries, README, and caption chunks for cross-checks.
-    parts.append("\n=== CORRECTIONS, REPORTING SUMMARIES & CAPTIONS ===")
+    # Include reporting summaries, README, and caption chunks for cross-checks.
+    parts.append("\n=== REPORTING SUMMARIES & CAPTIONS ===")
     for ch in ingested.chunks:
         low_src = ch.source_file.lower()
         is_special = (
             ch.source_file == "README.md"
-            or "correction" in low_src
             or "reporting" in low_src
             or ch.block_kind == "caption"
         )
@@ -127,15 +127,15 @@ def _build_audit_prompt(
     parts.append(
         "\nINSTRUCTIONS:\n"
         "1. Cross-check all numbers in the numbered claims against the extracted PDF tables, "
-        "attached figure images, captions, and any published correction PDFs.\n"
-        "2. Detect INTERNAL CONTRADICTIONS (e.g., text vs table/figure mismatch, errata in "
-        "correction.pdf/author_correction.pdf, mismatched denominators or sample sizes, or OCR "
+        "attached figure images and captions. Ignore references to published corrections.\n"
+        "2. Detect INTERNAL CONTRADICTIONS (e.g., text vs table/figure mismatch, "
+        "mismatched denominators or sample sizes, or OCR "
         "misreads clarified by the figure image).\n"
-        "3. Populate claim_contradictions ONLY when a figure, table, or correction directly "
+        "3. Populate claim_contradictions ONLY when a figure or table directly "
         "contradicts a specific numbered claim.\n"
-        "4. Strictly separate documented_problems (explicit errata, inconsistencies, design limits "
-        "noted in the paper/supplements) from missing_information (unreported methods, missing "
-        "raw data, or absent code/details).\n"
+        "4. Strictly separate documented_problems (ONLY inconsistencies or "
+        "design defects — NEVER expected study-design differences between assays/screens) from "
+        "missing_information (unreported methods, missing raw data, or absent code/details).\n"
         "5. Every finding and contradiction MUST cite real figure_ids, table_ids, or chunk_ids "
         "from above with an exact short quote.\n"
     )
@@ -169,7 +169,7 @@ def _resolve_refs(
                 source_file=fig.source_file,
                 page=fig.page,
                 figure_id=fig.figure_id,
-                quote=trimmed_quote or (fig.caption or fig.figure_id),
+                quote=grounded_quote(trimmed_quote, fig.caption or ""),
             )
         )
 
@@ -184,7 +184,7 @@ def _resolve_refs(
                 source_file=tbl.source_file,
                 page=tbl.page,
                 table_id=tbl.table_id,
-                quote=trimmed_quote or (tbl.caption or tbl.table_id),
+                quote=grounded_quote(trimmed_quote, "\n".join([tbl.caption or "", tbl.markdown])),
             )
         )
 
@@ -201,7 +201,7 @@ def _resolve_refs(
                 page=ch.page,
                 section=ch.section,
                 paragraph_index=ch.paragraph_index,
-                quote=trimmed_quote or ch.text[:250],
+                quote=grounded_quote(trimmed_quote, ch.text),
             )
         )
 
@@ -225,7 +225,7 @@ def audit_figures_and_tables(
         response_model=_RawFigureTableAudit,
         system_instruction=(
             "You are a multimodal scientific figure and table auditor. Report only "
-            "discrepancies, corrections, and consistencies directly observed in the provided "
+            "discrepancies and consistencies directly observed in the provided "
             "tables, figures, and chunks."
         ),
         images=images or None,

@@ -15,6 +15,8 @@ from paper_auditor.collection_synthesizer import synthesize_collection
 from paper_auditor.config import AuditorSettings
 from paper_auditor.dossier_writer import (
     DossierValidationError,
+    _compact_claim_missing_entries,
+    _dedupe_semantic,
     render_dossier_markdown,
     validate_dossier,
     write_dossier,
@@ -216,6 +218,31 @@ def test_validate_dossier_blocks_invalid_citations_and_missing_sections(tmp_path
     good_md = render_dossier_markdown(dossier)
     validate_dossier(dossier, good_md, ingested)
 
+    wrong_page = dossier.model_copy(deep=True)
+    wrong_page.evidence_check[0].citations[0].page = 2
+    with pytest.raises(DossierValidationError, match="citation coordinates"):
+        validate_dossier(wrong_page, render_dossier_markdown(wrong_page), ingested)
+
+    bare_file = dossier.model_copy(deep=True)
+    bare_file.evidence_check[0].citations[0].chunk_id = None
+    bare_file.evidence_check[0].citations[0].page = None
+    with pytest.raises(DossierValidationError, match="zero valid index citations"):
+        validate_dossier(bare_file, render_dossier_markdown(bare_file), ingested)
+
+    fabricated = dossier.model_copy(deep=True)
+    fabricated.evidence_check[0].citations[0].quote = "All 100 results matched."
+    with pytest.raises(DossierValidationError, match="quote does not appear"):
+        validate_dossier(fabricated, render_dossier_markdown(fabricated), ingested)
+
+    repeated = dossier.model_copy(deep=True)
+    repeated.evidence_check.append(repeated.evidence_check[0])
+    with pytest.raises(DossierValidationError, match="Duplicate"):
+        validate_dossier(repeated, render_dossier_markdown(repeated), ingested)
+
+    inline = good_md.replace("## 6. Questions", "prefix ## 6. Questions")
+    with pytest.raises(DossierValidationError, match="Missing mandatory section"):
+        validate_dossier(dossier, inline, ingested)
+
     broken_md = good_md.replace("## 6. Questions for the authors", "## Questions")
     with pytest.raises(DossierValidationError, match="Missing mandatory section"):
         validate_dossier(dossier, broken_md, ingested)
@@ -278,7 +305,7 @@ def test_write_dossier_compresses_long_summary_and_collection_detects_shared_has
             "documented_problems": [],
             "missing_information": ["Clinical outcomes file absent."],
             "questions_for_authors": ["Could you share clinical outcomes?"],
-            "decision": "Major revision",
+            "decision": "Accept",
             "confidence": "High",
             "justification": "Primary endpoints cannot be reproduced without clinical outcomes.",
         }
@@ -302,6 +329,7 @@ def test_write_dossier_compresses_long_summary_and_collection_detects_shared_has
 
     dossier1, md_path1 = write_dossier(ing1, claims1, repro1, fig1, client, out_dir)
     assert len(dossier1.summary.split()) <= 150
+    assert dossier1.recommendation.decision == "Major revision"
     assert md_path1.is_file()
 
     dossier2 = PaperDossier(
@@ -383,7 +411,9 @@ def test_cli_run_end_to_end_pipeline(monkeypatch: pytest.MonkeyPatch, tmp_path: 
                 "s = int(df['n'].sum())\n"
                 "res = {'1': {'status': 'verified' if s == 30 else 'contradicted', "
                 "'recomputed': {'sum': s}, 'reported': {'sum': 30}, "
-                "'source_files': ['data/vals.csv'], 'notes': f'sum={s}'}}\n"
+                "'source_files': ['data/vals.csv'], 'evidence_basis': 'recomputed', "
+                "'source_locations': [{'source_file': 'data/vals.csv', 'sheet': 'default', "
+                "'data_rows': [1, 2], 'columns': ['n']}], 'notes': f'sum={s}'}}\n"
                 "print('__AUDIT_JSON_START__')\n"
                 "print(json.dumps(res))\n"
                 "print('__AUDIT_JSON_END__')\n"
@@ -429,6 +459,13 @@ def test_cli_run_end_to_end_pipeline(monkeypatch: pytest.MonkeyPatch, tmp_path: 
             dossier_resp,
             paper2_claims,
             repro_plan_2,
+            json.dumps({"checks": [{
+                "claim_id": 1,
+                "equivalent": True,
+                "chunk_id": "paper_pdf__p001__b002",
+                "exact_quote": "sum 40",
+                "reason": "The code sums the same two rows specified in the paper.",
+            }]}),
             fig_audit,
             dossier_resp,
             collection_resp,
@@ -454,3 +491,122 @@ def test_cli_run_end_to_end_pipeline(monkeypatch: pytest.MonkeyPatch, tmp_path: 
     d2 = PaperDossier.model_validate_json((out_dir / "02_Beta" / "dossier.json").read_text("utf-8"))
     assert d1.evidence_check[0].verdict == "Verified"
     assert d2.evidence_check[0].verdict == "Contradicted"
+
+
+def test_reporting_gaps_semantic_dedupe_and_claim_grouping() -> None:
+    """Near-paraphrase problems collapse cleanly and shared claim gaps group into ranges."""
+    deduped = _dedupe_semantic(
+        [
+            "In Figure 1, Panel A, the curves are incorrect relative to the y axis, requiring an erratum correction.",
+            "Figure 1, Panel A, contains incorrect curve plotting relative to the y-axis.",
+            "Table 2 has a wrong footnote symbol.",
+        ]
+    )
+    assert len(deduped) == 2
+
+    grouped = _compact_claim_missing_entries(
+        [
+            EvidenceAssessment(
+                claim_id=2,
+                verdict="Cannot be assessed",
+                rationale="Missing raw matrix.",
+                missing_evidence="Raw cohort data missing.",
+            ),
+            EvidenceAssessment(
+                claim_id=3,
+                verdict="Cannot be assessed",
+                rationale="Missing raw matrix.",
+                missing_evidence="Raw cohort data missing",
+            ),
+            EvidenceAssessment(
+                claim_id=4,
+                verdict="Cannot be assessed",
+                rationale="Missing raw matrix.",
+                missing_evidence="Raw cohort data missing.",
+            ),
+            EvidenceAssessment(
+                claim_id=6,
+                verdict="Verified",
+                rationale="OK.",
+            ),
+        ]
+    )
+    assert grouped == ["Claims 2-4: Raw cohort data missing."]
+
+def test_cli_ignores_collection_extras_and_rejects_output_inside_paper(tmp_path: Path) -> None:
+    from paper_auditor.cli import _resolve_paper_dirs, main
+
+    collection = tmp_path / "collection"
+    study = collection / "study"
+    study.mkdir(parents=True)
+    (study / "article.pdf").touch()
+    (collection / "output").mkdir()
+    (collection / "author_correction.pdf").touch()
+    assert _resolve_paper_dirs(collection) == [study]
+    assert main(["ingest", str(study), "--out", str(study / "generated")]) == 1
+    assert not (study / "generated").exists()
+    assert main(["ingest", str(study), "--out", str(collection)]) == 1
+    assert not (study / "ingested_paper.json").exists()
+
+def test_full_run_attempts_later_papers_and_reports_partial_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from paper_auditor import cli
+
+    target = tmp_path / "papers"
+    for name in ("a", "b"):
+        folder = target / name
+        folder.mkdir(parents=True)
+        (folder / "paper.pdf").touch()
+    attempted = []
+
+    def broken_ingest(path: Path, *_args, **_kwargs):
+        attempted.append(path.name)
+        raise OSError("Fixture read failed")
+
+    monkeypatch.setattr(cli, "ingest_paper_folder", broken_ingest)
+
+    def unavailable_collection(*_args, **_kwargs):
+        raise cli.LLMQuotaOrTransportError("Fixture provider unavailable")
+
+    monkeypatch.setattr(cli, "synthesize_collection", unavailable_collection)
+    out = tmp_path / "out"
+    assert cli.main(["run", str(target), "--out", str(out)]) == 1
+    assert attempted == ["a", "b"]
+    for name in ("a", "b"):
+        dossier = PaperDossier.model_validate_json((out / name / "dossier.json").read_text("utf-8"))
+        assert dossier.main_claims == []
+        assert "partial" in dossier.summary.lower()
+
+    report = json.loads((out / "run_report.json").read_text(encoding="utf-8"))
+    assert set(report["paper_errors"]) == {"a", "b"}
+    assert (out / "collection_summary.md").is_file()
+    assert report["collection_error"]
+
+def test_visual_discrepancy_does_not_override_a_recomputation() -> None:
+    from paper_auditor.dossier_writer import _merge_assessments_and_checks
+    from paper_auditor.schemas import ClaimVisualUpdate
+
+    claim = Claim(claim_id=1, claim_text="The total is 30.", claim_type="quantitative")
+    observed = EvidenceAssessment(claim_id=1, verdict="Verified", rationale="CSV sums to 30.")
+    repro = ReproducibilityAuditResult(paper_id="fixture", assessments=[observed])
+    visual = FigureTableAuditResult(
+        paper_id="fixture",
+        claim_contradictions=[ClaimVisualUpdate(claim_id=1, rationale="The plot appears to show 40.")],
+    )
+    merged, checks = _merge_assessments_and_checks([claim], repro, visual)
+    assert observed.verdict == "Verified"
+    assert merged[0].verdict == "Cannot be assessed"
+    assert "CSV sums to 30" in merged[0].rationale
+    assert checks.not_executed[0].status == "not_executed"
+
+
+def test_collection_cover_pdf_does_not_hide_child_papers(tmp_path: Path) -> None:
+    from paper_auditor.cli import _resolve_paper_dirs
+
+    (tmp_path / "cover.pdf").touch()
+    paths = [tmp_path / name for name in ("astronomy", "economics")]
+    for path in paths:
+        path.mkdir()
+        (path / "article.PDF").touch()
+    assert _resolve_paper_dirs(tmp_path) == paths

@@ -14,11 +14,31 @@ from paper_auditor.ingestor import ingest_paper_folder
 from paper_auditor.llm_client import GeminiClient
 from paper_auditor.reproducibility_agent import (
     _detect_cheat_except_handlers,
+    _ensure_coherent_rationale,
+    _extract_claim_exceptions,
+    _has_gross_reported_mismatch,
+    _method_hazards,
+    _reported_numeric_comparisons,
+    _resolve_source_file_citations,
+    _review_contradictions,
+    _unchanged_without_inputs,
     _valid_data_source_files,
+    _VerificationPlan,
     audit_reproducibility,
 )
 from paper_auditor.sandbox import SandboxRunner
-from paper_auditor.schemas import Citation, Claim, ClaimExtractionResult
+from paper_auditor.schemas import (
+    CheckEntry,
+    Citation,
+    Claim,
+    ClaimExtractionResult,
+    DataAndCodeCheck,
+    DataFileEntry,
+    DocumentChunk,
+    EvidenceAssessment,
+    IngestedPaper,
+    SheetSummary,
+)
 
 
 class _QueuedModels:
@@ -81,9 +101,13 @@ def test_sandbox_docker_execution_isolated_network(tmp_path: Path) -> None:
         "print('__AUDIT_JSON_END__')\n"
     )
     res = runner.run_python_code(code, paper_dir=paper_dir)
-    assert res.exit_code == 0
-    assert res.parsed_results["1"]["mean"] == 3.0
-    if res.mode == "docker":
+    assert res.mode == "docker"
+    if res.exit_code == 125:
+        assert not res.parsed_results
+        assert "no code was executed" in res.stderr
+    else:
+        assert res.exit_code == 0
+        assert res.parsed_results["1"]["mean"] == 3.0
         assert res.parsed_results["1"]["net_blocked"] is True
 
 
@@ -158,8 +182,12 @@ def test_reproducibility_agent_repair_and_three_states(tmp_path: Path) -> None:
                 "df = pd.read_csv(Path(os.environ['PAPER_DIR']) / 'data' / 'rates.csv')\n"
                 "pct = round(float(df.loc[0, 'cases'] / df.loc[0, 'total'] * 100.0), 1)\n"
                 "status = 'verified' if abs(pct - 6.8) <= 0.1 else 'contradicted'\n"
-                "res = {'1': {'status': status, 'recomputed': {'pct': pct}, 'reported': {'pct': 6.8}, "
-                "'source_files': ['data/rates.csv'], 'notes': f'41/605 = {pct}%'}}\n"
+                "recomputed = {'pct': pct, 'cases': int(df.loc[0, 'cases']), 'total': int(df.loc[0, 'total'])}\n"
+                "res = {'1': {'status': status, 'recomputed': recomputed, "
+                "'reported': {'pct': 6.8, 'cases': 41, 'total': 605}, "
+                "'source_files': ['data/rates.csv'], 'evidence_basis': 'recomputed', "
+                "'source_locations': [{'source_file': 'data/rates.csv', 'sheet': 'default', "
+                "'data_rows': [1, 1], 'columns': ['cases', 'total']}], 'notes': f'41/605 = {pct}%'}}\n"
                 "print('__AUDIT_JSON_START__')\n"
                 "print(json.dumps(res))\n"
                 "print('__AUDIT_JSON_END__')\n"
@@ -317,8 +345,10 @@ def test_source_file_normalization_and_per_claim_exception_repair(tmp_path: Path
                 "from pathlib import Path\n"
                 "df = pd.read_csv(Path(os.environ['PAPER_DIR']) / 'data' / 'counts.csv')\n"
                 "total = int(df['n'].sum())\n"
-                "res = {'1': {'status': 'verified', 'recomputed': {'total': total}, "
-                "'source_files': ['data/counts.csv [default]'], 'notes': 'sum=30'}}\n"
+                "res = {'1': {'status': 'verified', 'recomputed': {'total': total}, 'reported': {'total': 30}, "
+                "'source_files': ['data/counts.csv [default]'], 'evidence_basis': 'recomputed', "
+                "'source_locations': [{'source_file': 'data/counts.csv', 'sheet': 'default', "
+                "'data_rows': [1, 2], 'columns': ['n']}], 'notes': 'sum=30'}}\n"
                 "print('__AUDIT_JSON_START__')\n"
                 "print(json.dumps(res))\n"
                 "print('__AUDIT_JSON_END__')\n"
@@ -352,3 +382,304 @@ def test_ast_rejects_verified_inside_except_block() -> None:
     )
     assert _detect_cheat_except_handlers(cheat_code)
     assert not _detect_cheat_except_handlers(clean_code)
+
+
+def test_contradicted_verdict_rewrites_optimistic_notes() -> None:
+    """Runtime rationale guardrail overrides misleading pre-written 'verified' notes."""
+    rewritten = _ensure_coherent_rationale(
+        "contradicted",
+        "Successfully verified cohort count (80660) in sheet.",
+        {"total_nuclei": 79697, "reported": {"total_nuclei": 80660}},
+    )
+    assert "successfully verified" not in rewritten.lower()
+    assert "79697" in rewritten
+    assert "diverge" in rewritten.lower()
+
+    genuine = _ensure_coherent_rationale(
+        "contradicted",
+        "Recomputed count 99 differs from 100 reported.",
+        {"count": 99},
+    )
+    assert genuine == "Recomputed count 99 differs from 100 reported."
+
+
+def test_gross_reported_mismatch_and_silent_exception_detection() -> None:
+    """Gross numeric mismatches block bogus Verified verdicts; silent KeyErrors trigger repair."""
+    mismatch = _has_gross_reported_mismatch(
+        {
+            "total_cancers": 1005,
+            "pct_at_least_two": 0.0,
+            "reported": {"total_cancers": 805, "pct_at_least_two": 47.0},
+        }
+    )
+    assert mismatch is not None
+    assert "total_cancers" in mismatch
+
+    p_mismatch = _has_gross_reported_mismatch(
+        {
+            "z_computed": 5.31,
+            "p_computed": 1e-7,
+            "reported": {"z": 2.44, "p": 0.014},
+        }
+    )
+    assert p_mismatch is not None
+
+    assert (
+        _has_gross_reported_mismatch(
+            {"median_age": 55.4, "reported": {"median_age": 55}}
+        )
+        is None
+    )
+
+    plan = _VerificationPlan(verifiable_claim_ids=[8])
+    exceptions = _extract_claim_exceptions(
+        plan,
+        {"8": {"status": "cannot_be_assessed", "notes": "'subpopulation'"}},
+    )
+    assert "8" in exceptions
+
+def test_numeric_comparison_requires_complete_matching_metrics() -> None:
+    assert not _reported_numeric_comparisons({"max_samples": 22, "reported": {"n_samples": 22}})
+    assert not _reported_numeric_comparisons({"pct": 12, "reported": {"pct": 12, "n": 149}})
+    assert _reported_numeric_comparisons({"n": 1009, "reported": {"n": 1005}}) == [False]
+    assert _reported_numeric_comparisons({"pct": 90.196, "reported": {"pct": 90.0}}) == [True]
+
+
+def test_docker_unavailable_does_not_launch_host_python(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr("paper_auditor.sandbox._docker_image_ready", lambda _image: False)
+    runner = SandboxRunner(AuditorSettings(GEMINI_API_KEY="dummy", SANDBOX_USE_DOCKER=True))
+    result = runner.run_python_code("print('host execution')", paper_dir=tmp_path)
+    assert result.mode == "docker"
+    assert result.exit_code == 125
+    assert not result.stdout
+
+def test_empty_input_control_flags_constant_results() -> None:
+    copied = {"status": "verified", "recomputed": {"mean": 33.2}}
+    with_data = {"1": copied, "2": {"status": "verified", "recomputed": {"n": 1005}}}
+    without_data = {"1": copied, "2": {"status": "cannot_be_assessed"}}
+    assert _unchanged_without_inputs(with_data, without_data) == {"1"}
+
+def test_comparisons_include_percent_strings_and_require_all_metrics() -> None:
+    assert _reported_numeric_comparisons({
+        "n": 153, "rate": 90.2, "reported": {"n": "153", "rate": "90%"}
+    }) == [True, True]
+    assert not _reported_numeric_comparisons({
+        "n": 153, "reported": {"n": 153, "rate": "90%"}
+    })
+    assert not _reported_numeric_comparisons({
+        "rate": 80, "recomputed_rate": 90, "reported": {"rate": "90%"}
+    })
+    assert not _reported_numeric_comparisons({
+        "n": 153, "rate": float("inf"), "reported": {"n": 153, "rate": "90%"}
+    })
+    assert not _reported_numeric_comparisons({
+        "n": 153, "p": 0.003, "reported": {"n": 153, "p": "<0.001"}
+    })
+
+
+def test_rate_with_different_cohort_is_not_comparable() -> None:
+    assert not _reported_numeric_comparisons({
+        "total": 90, "mutant": 11, "pct": 12,
+        "reported": {"total": 149, "mutant": 18, "pct": 12},
+    })
+    assert not _reported_numeric_comparisons({
+        "total_cancers": 1005, "percentage": 100.0,
+        "reported": {"total_cancers": 805, "percentage": "82%"},
+    })
+    assert _reported_numeric_comparisons({
+        "total": 149, "mutant": 16, "pct": 11,
+        "reported": {"total": 149, "mutant": 18, "pct": 12},
+    }) == [True, False, False]
+
+def test_sandbox_handles_ambiguous_and_invalid_results() -> None:
+    from paper_auditor.sandbox import extract_audit_json
+
+    def marked(payload: str) -> str:
+        return f"__AUDIT_JSON_START__\n{payload}\n__AUDIT_JSON_END__"
+
+    assert extract_audit_json(marked('{"1": {"n": 5}}')) == {"1": {"n": 5}}
+    assert extract_audit_json(marked('{"1": 1, "1": 2}')) == {}
+    assert extract_audit_json(marked('{"1": NaN}')) == {}
+    assert extract_audit_json(marked('{"1": 1e400}')) == {}
+    assert extract_audit_json(marked('{"1": ' + '[' * 1500 + '0' + ']' * 1500 + '}')) == {}
+    assert extract_audit_json(marked('{"1": 5}') + "\n" + marked('{"1": 6}')) == {}
+
+
+def test_reported_numeric_comparison_bounds_extreme_inputs() -> None:
+    assert not _reported_numeric_comparisons({
+        "n": 1, "reported": {"n": "1e" + "9" * 60}
+    })
+    assert not _reported_numeric_comparisons({
+        "n": 1, "reported": {"n": "9" * 60}
+    })
+
+def test_partial_aggregate_cannot_contradict_full_population_total() -> None:
+    assert not _reported_numeric_comparisons({
+        "individuals": 48, "total_cells": 70346,
+        "reported": {"individuals": 48, "total_cells": 80660},
+    })
+    assert not _reported_numeric_comparisons({
+        "total_records": 70346, "reported": {"total_records": 80660}
+    })
+    assert _reported_numeric_comparisons({
+        "individuals": 48, "total_cells": 80660,
+        "reported": {"individuals": 48, "total_cells": 80660},
+    }) == [True, True]
+    assert _reported_numeric_comparisons({
+        "total_items": 100, "positive": 30,
+        "reported": {"total_items": 100, "positive": 40},
+    }) == [True, False]
+
+def test_claim_value_coverage_blocks_partial_counts() -> None:
+    from paper_auditor.reproducibility_agent import _uncovered_claim_values
+
+    values = ["80,660", "48"]
+    assert _uncovered_claim_values(values, {"individuals": 48, "high": 24, "low": 24}) == ["80,660"]
+    assert not _uncovered_claim_values(values, {"individuals": 48, "total_cells": 80660})
+    assert not _uncovered_claim_values(["6.8%", "41", "605"], {"pct": 6.8, "cases": 41, "total": 605})
+    assert _uncovered_claim_values(["90%"], {"individuals": 90}) == ["90%"]
+    assert _uncovered_claim_values(["53-63%", "48"], {"individuals": 48}) == ["53-63%"]
+
+def test_tabular_provenance_validates_regions_and_rejects_copied_statistics(tmp_path: Path) -> None:
+    from paper_auditor.reproducibility_agent import (
+        _copies_indexed_result,
+        _format_manifest_summary,
+        _resolve_source_file_citations,
+    )
+
+    data = tmp_path / "paper" / "data"
+    data.mkdir(parents=True)
+    (data / "example.csv").write_text(
+        "contact,reported_frequency,count\n"
+        "audit@example.invalid,0.52,166\nother@example.invalid,0.16,182\n", encoding="utf-8",
+    )
+    index = ingest_paper_folder(data.parent, tmp_path / "out")
+    manifest = {entry.rel_path: entry for entry in index.data_manifest}
+    name = "data/example.csv"
+    location = {
+        "source_file": name, "sheet": "default", "data_rows": [1, 1],
+        "columns": ["reported_frequency", "count"],
+    }
+    valid = _resolve_source_file_citations(index.paper_id, [name], manifest, [location])
+    assert len(valid) == 1
+    assert not _resolve_source_file_citations(
+        index.paper_id, [name], manifest, [{**location, "data_rows": [1, 100]}]
+    )
+    assert not _resolve_source_file_citations(
+        index.paper_id, [name], manifest, [{**location, "columns": ["invented_column"]}]
+    )
+    assert _copies_indexed_result({"frequency": 0.52}, valid, manifest)
+    assert not _copies_indexed_result({"count_sum": 348}, valid, manifest)
+    assert "audit@example.invalid" not in _format_manifest_summary(index)
+
+
+def test_explicit_quantities_in_claim_text_are_required() -> None:
+    from paper_auditor.reproducibility_agent import _claim_quantities, _uncovered_claim_values
+
+    claim = Claim(
+        claim_id=1, claim_type="quantitative", reported_values=["0.52"],
+        claim_text="In Table 1, 83 patients in 30 families had a frequency of 0.52.",
+    )
+    assert _claim_quantities(claim) == ["0.52", "83", "30"]
+    assert _uncovered_claim_values(_claim_quantities(claim), {"frequency": 0.52}) == ["83", "30"]
+
+
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [
+        ({"equivalent": True, "exact_quote": "sum of all four intervals"}, "Contradicted"),
+        ({"equivalent": False, "exact_quote": "sum of all four intervals"}, "Cannot be assessed"),
+        ({"equivalent": True, "exact_quote": "sum of the first three intervals"}, "Cannot be assessed"),
+        (None, "Cannot be assessed"),
+    ],
+)
+def test_method_review_requires_grounded_equivalence(
+    response: dict[str, Any] | None, expected: str
+) -> None:
+    chunk = DocumentChunk(
+        chunk_id="method", paper_id="solar", source_file="paper.pdf",
+        page=2, paragraph_index=1, section="Methods",
+        text="The yield is the sum of all four intervals measured in kWh.",
+    )
+    paper = IngestedPaper(paper_id="solar", paper_dir="unused", chunks=[chunk])
+    claim = Claim(claim_id=1, claim_text="Energy totaled 48 kWh.", claim_type="quantitative")
+    evaluation = EvidenceAssessment(
+        claim_id=1, verdict="Contradicted", rationale="Computed 42 kWh."
+    )
+    check = CheckEntry(target="Claim 1", status="failed", details="Computed 42 kWh.")
+    data_check = DataAndCodeCheck(failed=[check])
+    client = GeminiClient(AuditorSettings(GEMINI_API_KEY="test-key"))
+    if response is not None:
+        models = _QueuedModels([json.dumps({"checks": [{
+            **response,
+            "claim_id": 1,
+            "chunk_id": "method",
+            "reason": "Compare the published interval scope with the script.",
+        }]})])
+        client._client = SimpleNamespace(models=models)  # type: ignore[assignment]
+    else:
+        client = GeminiClient(AuditorSettings(GEMINI_API_KEY=""))
+
+    _review_contradictions(paper, [claim], [evaluation], data_check, "sum(intervals)", client)
+
+    assert evaluation.verdict == expected
+    assert data_check.failed[0].details == evaluation.rationale
+    if expected == "Contradicted":
+        assert evaluation.citations[0].chunk_id == "method"
+    else:
+        assert "equivalence" in evaluation.rationale
+        assert not evaluation.citations
+
+
+def test_method_hazards_detect_lossy_operations_without_flagging_literal_filters() -> None:
+    script = """
+controls = data[data["kind"].astype(str).str.strip() == "Control"]
+ages = controls["age"]
+largest = int(ages.max())
+same = data["r1"].astype(str).str.strip() == data["r2"].astype(str).str.strip()
+score = same.sum()
+result = {"recomputed": {
+    "max_age": largest,
+    "agreement_count": score,
+    "control_count": len(controls),
+    "sum": sum(ages),
+}}
+"""
+    assert _method_hazards(script) == {
+        "max_age": "The script truncates a measured minimum or maximum.",
+        "agreement_count": "The script tests equality after converting observations to text.",
+    }
+
+
+@pytest.mark.parametrize(("rows", "expected"), [
+    ([1, 2, 3], (1, 3)),
+    ([1, 3], (1, 3)),
+    ([1, 3, 4], None),
+    ([1, 2, 3, 4], None),
+    ([True, 3], None),
+])
+def test_source_locations_keep_exact_contiguous_rows(
+    rows: list[int], expected: tuple[int, int] | None
+) -> None:
+    path = "data/readings.csv"
+    entry = DataFileEntry(
+        file_id="readings", rel_path=path, directory_role="data", file_type="csv",
+        size_bytes=10, sha256="unused",
+        sheets=[SheetSummary(
+            sheet_name="default", n_rows=3, n_cols=1, columns=["reading"], data_row_count=3,
+        )],
+    )
+    citations = _resolve_source_file_citations("paper", [path], {path: entry}, [{
+        "source_file": path, "sheet": "default", "data_rows": rows, "columns": ["reading"],
+    }])
+    assert (citations[0].data_rows if citations else None) == expected
+
+
+def test_physical_quantity_is_not_a_population_total() -> None:
+    from paper_auditor.reproducibility_agent import _uncovered_claim_values
+
+    assert not _uncovered_claim_values(["48 kWh", "4 intervals"], {"energy": 48, "count": 4})
+    assert _uncovered_claim_values(["90 percent"], {"individuals": 90}) == ["90 percent"]
+    assert _reported_numeric_comparisons({
+        "total_energy_kwh": 42, "reported": {"total_energy_kwh": 48},
+    }) == [False]
