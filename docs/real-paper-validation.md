@@ -42,3 +42,12 @@ three outputs with missing row/column provenance. The bounded repair now
 passes their claim IDs and asks for the exact locations read. Outputs stay
 unassessed when those locations cannot be substantiated. Results are
 retained when the provider cannot complete an optional repair.
+
+The final isolated Horst run `42159c6f8d47` validated its dossier in
+46.13 s at an estimated USD 0.004955. The repaired script recalculated
+344 observations, 17 variables and 336 missing values (5.7%) from rows
+1–344 of `data/penguins_raw.csv`, anchored to PDF pages 2 and 8.
+All three real papers thus had at least one validated numerical result
+across the collection run and the separate Horst rerun. The timings
+and costs correspond to separate runs. The suite passed 58 tests,
+Ruff and mypy.
