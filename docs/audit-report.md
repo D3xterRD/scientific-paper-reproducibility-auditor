@@ -83,3 +83,33 @@ structural validation. The two automated contradictions require manual
 review. The age comparison used a different calculation than the reported
 median, and the concordance check did not establish equivalence with the
 paper's matching procedure. The rerun is separate from the collection benchmark.
+
+### Method-equivalence checks
+
+The earlier isolated Cohen run exposed an age-range check that truncated
+minimum and maximum values and a concordance check that compared mutation
+representations as raw strings. The updated auditor detected both operations
+in the archived verification script and classified both claims as Cannot be
+assessed when replaying the original sandbox results.
+
+Other contradictions must pass a separate method review grounded in an
+indexed source quote. Regression tests check that a true mismatch on a
+synthetic solar-energy total can remain decisive, while a rejected method,
+an invalid quote or an unavailable reviewer results in abstention. These
+checks reduce known failure modes and do not establish equivalence for
+arbitrary generated code.
+
+A complete Docker collection run with the separate method-review gate,
+`7426f8f18fb9`, finished in 239.28 s (estimated USD 0.041837). All five
+dossiers and the collection summary passed validation. It reported 1
+Verified, 0 Contradicted and 52 Cannot be assessed. The subsequent static
+method and contiguous-row safeguards were evaluated independently.
+
+Three synthetic out-of-collection papers ran in Docker under `8e28af4e142a`
+in 31.83 s (estimated USD 0.003786). They exposed dropped quantities such as
+30 birds and 48 kWh and a failure to distinguish physical totals from cohort
+counts. After correction, replay of the original sandbox results verified the
+wetland bird total, contradicted the synthetic solar-energy total (42 kWh
+calculated versus 48 kWh reported), and kept the soil-retention claim
+unassessed because the raw measurements were withheld. The solar replay
+included live method review. These are synthetic tests with known answers.

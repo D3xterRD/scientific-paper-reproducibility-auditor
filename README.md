@@ -187,3 +187,25 @@ structural validation. The two automated contradictions require manual
 review. The age comparison used a different calculation than the reported
 median, and the concordance check did not establish equivalence with the
 paper's matching procedure. The rerun is separate from the collection benchmark.
+
+### Confirming the method before reporting a contradiction
+
+Numeric discrepancies are screened for method equivalence before publication.
+The auditor inspects generated code for integer truncation of measured extrema
+and text-converted equality in mismatching metrics. Remaining candidates need
+a separate method review and an exact quote in an indexed paper excerpt.
+An unresolved method comparison is reported as Cannot be assessed.
+
+A replay of the archived Cohen sandbox output downgraded both disputed
+contradictions without making a model call. The original sandbox output was
+preserved. This replay validates the new verdict gate on the old computations.
+
+Docker run `7426f8f18fb9` completed all five papers and passed output
+validation in 239.28 s (estimated USD 0.041837). This run used the first
+method-review gate. The later deterministic safeguards were validated
+separately using the archived Cohen output and targeted tests.
+
+The synthetic holdout covers a verified wetland survey count, a deliberately
+incorrect solar-energy total, and an unassessable soil-retention claim with
+the raw data withheld. The validation results and distinct replay results
+are in [the audit report](docs/audit-report.md).
